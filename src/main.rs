@@ -41,11 +41,57 @@ const OPEN_REFRESH_FRESHNESS: Duration = Duration::from_secs(5);
 // reopening the companion does not intentionally show older data.
 const MOBILE_REFRESH_FRESHNESS: Duration = Duration::from_secs(5);
 // Codex usage reads launch a short-lived `codex app-server` process. Keep
-// those memory-heavy children serialized; parallel launches can otherwise
-// multiply their RSS into hundreds of megabytes during a refresh burst.
-const MAX_RPC_CONCURRENCY: usize = 1;
-const INTERACTIVE_REFRESH_CONCURRENCY: usize = 1;
-const INTERACTIVE_DISCOVERY_CONCURRENCY: usize = 1;
+// those memory-heavy children serialized, while letting Antigravity CLI checks
+// overlap with Codex and each other within a small bounded concurrency cap.
+const MAX_RPC_CONCURRENCY: usize = 3;
+const MAX_CODEX_RPC_CONCURRENCY: usize = 1;
+const MAX_ANTIGRAVITY_RPC_CONCURRENCY: usize = 2;
+const INTERACTIVE_REFRESH_CONCURRENCY: usize = 3;
+const INTERACTIVE_DISCOVERY_CONCURRENCY: usize = 2;
+
+#[derive(Clone)]
+struct RefreshLimiters {
+    overall: Arc<Semaphore>,
+    codex: Arc<Semaphore>,
+    antigravity: Arc<Semaphore>,
+}
+
+struct RefreshPermits {
+    _provider: Option<tokio::sync::OwnedSemaphorePermit>,
+    _operation: tokio::sync::OwnedSemaphorePermit,
+    _overall: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl RefreshLimiters {
+    fn new() -> Self {
+        Self {
+            overall: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
+            codex: Arc::new(Semaphore::new(MAX_CODEX_RPC_CONCURRENCY)),
+            antigravity: Arc::new(Semaphore::new(MAX_ANTIGRAVITY_RPC_CONCURRENCY)),
+        }
+    }
+
+    async fn acquire(
+        &self,
+        provider_id: &str,
+        operation_semaphore: &Arc<Semaphore>,
+    ) -> Option<RefreshPermits> {
+        // Acquire provider-specific permits before shared permits so a burst of
+        // serialized Codex accounts cannot starve concurrent Antigravity checks.
+        let provider = match provider_id {
+            providers::OPENAI => Some(self.codex.clone().acquire_owned().await.ok()?),
+            antigravity::ID => Some(self.antigravity.clone().acquire_owned().await.ok()?),
+            _ => None,
+        };
+        let operation = operation_semaphore.clone().acquire_owned().await.ok()?;
+        let overall = self.overall.clone().acquire_owned().await.ok()?;
+        Some(RefreshPermits {
+            _provider: provider,
+            _operation: operation,
+            _overall: overall,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaunchMode { Background, Open }
@@ -1430,7 +1476,7 @@ async fn refresh_known_accounts(
     config: Arc<Mutex<AppConfig>>,
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
-    rpc_semaphore: Arc<Semaphore>,
+    limiters: RefreshLimiters,
     operation_concurrency: usize,
 ) {
     let targets = accounts
@@ -1457,16 +1503,20 @@ async fn refresh_known_accounts(
         })
         .unwrap_or_default();
 
-    if !targets.is_empty() {
+    let operation_semaphore = Arc::new(Semaphore::new(operation_concurrency.max(1)));
+    let refresh_targets = async {
+        if targets.is_empty() {
+            return;
+        }
         let mut jobs = JoinSet::new();
-        let operation_semaphore = Arc::new(Semaphore::new(operation_concurrency.max(1)));
         for (id, candidate, cached_plan) in targets {
             let codex_path = codex_path.clone();
-            let rpc_semaphore = rpc_semaphore.clone();
+            let limiters = limiters.clone();
             let operation_semaphore = operation_semaphore.clone();
             jobs.spawn(async move {
-                let Ok(_operation_permit) = operation_semaphore.acquire_owned().await else { return None; };
-                let Ok(_permit) = rpc_semaphore.acquire_owned().await else { return None; };
+                let Some(_permits) = limiters.acquire(&candidate.provider_id, &operation_semaphore).await else {
+                    return None;
+                };
                 let result = providers::read_account_with_plan(&candidate, codex_path.as_deref(), cached_plan).await;
                 Some((id, candidate, result))
             });
@@ -1488,9 +1538,13 @@ async fn refresh_known_accounts(
                 Err(error) => eprintln!("refresh task failed: {error}"),
             }
         }
-    }
+    };
 
-    refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, false).await;
+    let refresh_manual_antigravity = async {
+        refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, false).await;
+    };
+
+    tokio::join!(refresh_targets, refresh_manual_antigravity);
 }
 
 async fn discover_new_accounts(
@@ -1499,7 +1553,7 @@ async fn discover_new_accounts(
     config: Arc<Mutex<AppConfig>>,
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
-    rpc_semaphore: Arc<Semaphore>,
+    limiters: RefreshLimiters,
     operation_concurrency: usize,
 ) {
     let cfg = config.lock().map(|cfg| cfg.clone()).unwrap_or_default();
@@ -1535,11 +1589,12 @@ async fn discover_new_accounts(
     let operation_semaphore = Arc::new(Semaphore::new(operation_concurrency.max(1)));
     for (order, candidate) in unknown.into_iter().enumerate() {
         let codex_path = codex_path.clone();
-        let rpc_semaphore = rpc_semaphore.clone();
+        let limiters = limiters.clone();
         let operation_semaphore = operation_semaphore.clone();
         jobs.spawn(async move {
-            let Ok(_operation_permit) = operation_semaphore.acquire_owned().await else { return None; };
-            let Ok(_permit) = rpc_semaphore.acquire_owned().await else { return None; };
+            let Some(_permits) = limiters.acquire(&candidate.provider_id, &operation_semaphore).await else {
+                return None;
+            };
             let result = providers::read_account(&candidate, codex_path.as_deref()).await;
             let identity_email = match &result {
                 Ok(reading) => reading.snapshot.email.clone(),
@@ -1883,7 +1938,7 @@ fn spawn_worker(
                 let refreshing = Arc::new(AtomicBool::new(false));
                 let refresh_pending = Arc::new(AtomicBool::new(false));
                 let discovering = Arc::new(AtomicBool::new(false));
-                let rpc_semaphore = Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY));
+                let refresh_limiters = RefreshLimiters::new();
                 let last_data_refresh = Arc::new(Mutex::new(None::<Instant>));
 
                 let mut mobile_server = start_mobile_server(
@@ -2011,7 +2066,7 @@ fn spawn_worker(
                             let refreshing2 = refreshing.clone();
                             let refresh_pending2 = refresh_pending.clone();
                             let discovering2 = discovering.clone();
-                            let rpc_semaphore2 = rpc_semaphore.clone();
+                            let refresh_limiters2 = refresh_limiters.clone();
                             let tx2 = tx.clone();
                             let last_data_refresh2 = last_data_refresh.clone();
                             let codex_path2 = codex_path.clone();
@@ -2032,7 +2087,7 @@ fn spawn_worker(
                                 // Fast lane: refresh already-known enabled accounts first.
                                 refresh_known_accounts(
                                     codex_path2.clone(), accounts2.clone(), config2.clone(), ui2.clone(), anchor2.clone(),
-                                    rpc_semaphore2.clone(),
+                                    refresh_limiters2.clone(),
                                     INTERACTIVE_REFRESH_CONCURRENCY,
                                 ).await;
 
@@ -2047,7 +2102,7 @@ fn spawn_worker(
                                 if !discovering2.swap(true, Ordering::SeqCst) {
                                     discover_new_accounts(
                                         codex_path2, accounts2, config2, ui2.clone(), anchor2,
-                                        rpc_semaphore2,
+                                        refresh_limiters2,
                                         INTERACTIVE_DISCOVERY_CONCURRENCY,
                                     ).await;
                                     discovering2.store(false, Ordering::SeqCst);
@@ -3349,5 +3404,43 @@ mod tests {
         assert_eq!(first_cached.snapshot.plan_type.as_deref(), Some("Google AI Pro"));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_limiters_overlap_antigravity_and_codex_while_serializing_codex() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Semaphore;
+
+        let limiters = super::RefreshLimiters::new();
+        let operation = Arc::new(Semaphore::new(super::INTERACTIVE_REFRESH_CONCURRENCY));
+
+        let codex_permit = limiters.acquire(providers::OPENAI, &operation).await.unwrap();
+        let agy_permit_1 = limiters.acquire(antigravity::ID, &operation).await.unwrap();
+        let agy_permit_2 = limiters.acquire(antigravity::ID, &operation).await.unwrap();
+
+        // A second Codex job must block while the first holds the Codex permit.
+        let blocked_codex = tokio::time::timeout(
+            Duration::from_millis(30),
+            limiters.acquire(providers::OPENAI, &operation),
+        )
+        .await;
+        assert!(blocked_codex.is_err());
+
+        // A third Antigravity job must block while two hold the Antigravity permits.
+        let blocked_agy = tokio::time::timeout(
+            Duration::from_millis(30),
+            limiters.acquire(antigravity::ID, &operation),
+        )
+        .await;
+        assert!(blocked_agy.is_err());
+
+        drop(codex_permit);
+        drop(agy_permit_1);
+        drop(agy_permit_2);
+
+        // Once released, both providers can acquire again immediately.
+        let _codex_again = limiters.acquire(providers::OPENAI, &operation).await.unwrap();
+        let _agy_again = limiters.acquire(antigravity::ID, &operation).await.unwrap();
     }
 }

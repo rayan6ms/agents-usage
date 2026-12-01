@@ -452,6 +452,17 @@ fn managed_executable(profile: &Path) -> Option<PathBuf> {
 struct IsolatedCliHome(PathBuf);
 
 impl IsolatedCliHome {
+    fn empty() -> io::Result<Self> {
+        let root = std::env::temp_dir().join(format!("agents-usage-agy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self(root))
+    }
+
     fn for_profile(profile: &Path) -> io::Result<Self> {
         let token_source = profile.join(PROFILE_DIR).join(TOKEN_FILE);
         if !token_source.is_file() {
@@ -460,14 +471,7 @@ impl IsolatedCliHome {
                 "Antigravity profile token file not found",
             ));
         }
-        let root = std::env::temp_dir().join(format!("agents-usage-agy-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-        }
-        let guard = Self(root);
+        let guard = Self::empty()?;
         let cli_dir = guard.0.join(".gemini").join("antigravity-cli");
         fs::create_dir_all(&cli_dir)?;
         let token_link = cli_dir.join(TOKEN_FILE);
@@ -709,10 +713,12 @@ fn locate_agy_executable() -> Option<PathBuf> {
 async fn run_agy_usage_cli(
     executable: &Path,
     isolated_home: Option<&Path>,
+    working_dir: &Path,
 ) -> Result<Vec<u8>, CliRefreshError> {
     let mut command = Command::new(executable);
     command
         .args(["-p", "/usage", "--output-format", "json"])
+        .current_dir(working_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -922,7 +928,7 @@ pub async fn read_t3_account(
         let isolated = IsolatedCliHome::for_profile(profile).map_err(|_| {
             ProviderError::Message("Could not prepare isolated Antigravity CLI environment".into())
         })?;
-        let output = run_agy_usage_cli(&executable, Some(isolated.path())).await;
+        let output = run_agy_usage_cli(&executable, Some(isolated.path()), isolated.path()).await;
         drop(isolated);
         match output {
             Ok(bytes) => {
@@ -976,21 +982,29 @@ pub async fn refresh_live(previous: Option<SavedQuota>) -> Option<Result<SavedQu
     let fallback_meta = previous.as_ref().or(saved.as_ref());
 
     let cli_error = match locate_agy_executable() {
-        Some(executable) => match run_agy_usage_cli(&executable, None).await {
-            Ok(bytes) => {
-                match SavedQuota::parse(&bytes, chrono::Utc::now().timestamp()) {
-                    Ok((parsed, _)) => {
-                        let report = parsed.with_fallback_metadata(fallback_meta);
-                        if let Err(error) = write_report(&report) {
-                            eprintln!("antigravity: {error}");
+        Some(executable) => {
+            let empty_cwd = IsolatedCliHome::empty().ok();
+            let fallback_cwd = std::env::temp_dir();
+            let working_dir = empty_cwd
+                .as_ref()
+                .map(IsolatedCliHome::path)
+                .unwrap_or(fallback_cwd.as_path());
+            match run_agy_usage_cli(&executable, None, working_dir).await {
+                Ok(bytes) => {
+                    match SavedQuota::parse(&bytes, chrono::Utc::now().timestamp()) {
+                        Ok((parsed, _)) => {
+                            let report = parsed.with_fallback_metadata(fallback_meta);
+                            if let Err(error) = write_report(&report) {
+                                eprintln!("antigravity: {error}");
+                            }
+                            return Some(Ok(report));
                         }
-                        return Some(Ok(report));
+                        Err(error) => CliRefreshError::Failed(error.to_owned()),
                     }
-                    Err(error) => CliRefreshError::Failed(error.to_owned()),
                 }
+                Err(error) => error,
             }
-            Err(error) => error,
-        },
+        }
         None => CliRefreshError::NotFound,
     };
 
@@ -1169,6 +1183,13 @@ mod tests {
         assert_eq!(local_email(&profile_a).as_deref(), Some("first@example.com"));
         assert_eq!(local_email(&profile_b).as_deref(), Some("second@example.com"));
         assert_eq!(local_email(&api_key_profile), None);
+
+        let empty = IsolatedCliHome::empty().unwrap();
+        let empty_path = empty.path().to_path_buf();
+        assert!(empty_path.is_dir());
+        assert!(fs::read_dir(&empty_path).unwrap().next().is_none());
+        drop(empty);
+        assert!(!empty_path.exists());
 
         let isolated = IsolatedCliHome::for_profile(&profile_a).unwrap();
         let tmp_path = isolated.path().to_path_buf();

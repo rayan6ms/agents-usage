@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.8 — 2026-12-01
+
+- Overlap Antigravity CLI refreshes with Codex and run up to two Antigravity profile checks concurrently while keeping Codex RPC refreshes serialized, cutting multi-account refresh times roughly in half.
+- Run headless Antigravity CLI (`agy -p /usage`) refreshes inside an empty isolated working directory so they avoid scanning the app's working directory or nearby repositories.
+
 ## 0.5.7 — 2026-11-28
 
 - Restore the **Show reset clock time** toggle to replace `• resets in` with a compact countdown and local reset clock (e.g. `2d23h (8:20am)` or `2d23h (08:20)`) on desktop and in the phone companion.
