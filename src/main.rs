@@ -1424,7 +1424,7 @@ async fn refresh_antigravity_account(
                 record.provider_id == antigravity::ID && !antigravity::is_manual_home(&record.home)
             }) || antigravity::has_t3_profiles();
             let run = match known {
-                Some(record) => record.enabled,
+                Some(record) => !allow_discover && record.enabled,
                 None => allow_discover && !has_t3 && antigravity::has_live_source(),
             };
             (run, settings.antigravity_report.clone())
@@ -1477,7 +1477,7 @@ async fn refresh_known_accounts(
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
     limiters: RefreshLimiters,
-    operation_concurrency: usize,
+    refresh_antigravity: bool,
 ) {
     let targets = accounts
         .lock()
@@ -1486,8 +1486,8 @@ async fn refresh_known_accounts(
                 .iter()
                 .filter(|record| {
                     record.enabled
-                        && !(record.provider_id == antigravity::ID
-                            && antigravity::is_manual_home(&record.home))
+                        && (record.provider_id != antigravity::ID
+                            || refresh_antigravity && !antigravity::is_manual_home(&record.home))
                 })
                 .map(|record| {
                     (
@@ -1503,7 +1503,7 @@ async fn refresh_known_accounts(
         })
         .unwrap_or_default();
 
-    let operation_semaphore = Arc::new(Semaphore::new(operation_concurrency.max(1)));
+    let operation_semaphore = Arc::new(Semaphore::new(INTERACTIVE_REFRESH_CONCURRENCY));
     let refresh_targets = async {
         if targets.is_empty() {
             return;
@@ -1514,9 +1514,7 @@ async fn refresh_known_accounts(
             let limiters = limiters.clone();
             let operation_semaphore = operation_semaphore.clone();
             jobs.spawn(async move {
-                let Some(_permits) = limiters.acquire(&candidate.provider_id, &operation_semaphore).await else {
-                    return None;
-                };
+                let _permits = limiters.acquire(&candidate.provider_id, &operation_semaphore).await?;
                 let result = providers::read_account_with_plan(&candidate, codex_path.as_deref(), cached_plan).await;
                 Some((id, candidate, result))
             });
@@ -1541,7 +1539,9 @@ async fn refresh_known_accounts(
     };
 
     let refresh_manual_antigravity = async {
-        refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, false).await;
+        if refresh_antigravity {
+            refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, false).await;
+        }
     };
 
     tokio::join!(refresh_targets, refresh_manual_antigravity);
@@ -1554,7 +1554,7 @@ async fn discover_new_accounts(
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
     limiters: RefreshLimiters,
-    operation_concurrency: usize,
+    refresh_antigravity: bool,
 ) {
     let cfg = config.lock().map(|cfg| cfg.clone()).unwrap_or_default();
     let candidates = providers::candidates(&cfg);
@@ -1569,10 +1569,13 @@ async fn discover_new_accounts(
         .unwrap_or_default();
     let unknown = candidates
         .into_iter()
+        .filter(|candidate| refresh_antigravity || candidate.provider_id != antigravity::ID)
         .filter(|candidate| !known.contains(&(candidate.provider_id.clone(), canonical_id(&candidate.home))))
         .collect::<Vec<_>>();
 
-    refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, true).await;
+    if refresh_antigravity {
+        refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, true).await;
+    }
     if unknown.is_empty() {
         return;
     }
@@ -1586,15 +1589,13 @@ async fn discover_new_accounts(
         })
         .collect::<HashMap<_, _>>();
     let mut jobs = JoinSet::new();
-    let operation_semaphore = Arc::new(Semaphore::new(operation_concurrency.max(1)));
+    let operation_semaphore = Arc::new(Semaphore::new(INTERACTIVE_DISCOVERY_CONCURRENCY));
     for (order, candidate) in unknown.into_iter().enumerate() {
         let codex_path = codex_path.clone();
         let limiters = limiters.clone();
         let operation_semaphore = operation_semaphore.clone();
         jobs.spawn(async move {
-            let Some(_permits) = limiters.acquire(&candidate.provider_id, &operation_semaphore).await else {
-                return None;
-            };
+            let _permits = limiters.acquire(&candidate.provider_id, &operation_semaphore).await?;
             let result = providers::read_account(&candidate, codex_path.as_deref()).await;
             let identity_email = match &result {
                 Ok(reading) => reading.snapshot.email.clone(),
@@ -1901,9 +1902,13 @@ fn spawn_worker(
                     None
                 };
 
+                let import_tx = tx.clone();
+                let _import_watcher = antigravity::watch_report(&config::app_config_dir(), move || {
+                    send(&import_tx, WorkerCommand::ReadAntigravityReport);
+                }).inspect_err(|error| eprintln!("Antigravity import watcher unavailable: {error}"));
                 let report_tx = tx.clone();
                 tokio::spawn(async move {
-                    // This checks only the local import file. The CLI owns all network access.
+                    // Keep checking T3's local cache and cover filesystems without notifications.
                     let mut tick = tokio::time::interval(Duration::from_secs(3));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
@@ -1940,6 +1945,7 @@ fn spawn_worker(
                 let discovering = Arc::new(AtomicBool::new(false));
                 let refresh_limiters = RefreshLimiters::new();
                 let last_data_refresh = Arc::new(Mutex::new(None::<Instant>));
+                let mut last_antigravity_refresh = None::<Instant>;
 
                 let mut mobile_server = start_mobile_server(
                     accounts.clone(), config.clone(), refreshing.clone(), tx.clone(), ui.clone(),
@@ -2058,6 +2064,9 @@ fn spawn_worker(
                                 if force { refresh_pending.store(true, Ordering::SeqCst); }
                                 continue;
                             }
+                            let refresh_antigravity = force || last_antigravity_refresh
+                                .is_none_or(|when| when.elapsed() >= Duration::from_secs(5 * 60));
+                            if refresh_antigravity { last_antigravity_refresh = Some(Instant::now()); }
                             let _ = ui.upgrade_in_event_loop(|ui| ui.set_refreshing(true));
                             let accounts2 = accounts.clone();
                             let config2 = config.clone();
@@ -2088,7 +2097,7 @@ fn spawn_worker(
                                 refresh_known_accounts(
                                     codex_path2.clone(), accounts2.clone(), config2.clone(), ui2.clone(), anchor2.clone(),
                                     refresh_limiters2.clone(),
-                                    INTERACTIVE_REFRESH_CONCURRENCY,
+                                    refresh_antigravity,
                                 ).await;
 
                                 // Once known accounts are current, the visible refresh operation is done.
@@ -2103,7 +2112,7 @@ fn spawn_worker(
                                     discover_new_accounts(
                                         codex_path2, accounts2, config2, ui2.clone(), anchor2,
                                         refresh_limiters2,
-                                        INTERACTIVE_DISCOVERY_CONCURRENCY,
+                                        refresh_antigravity,
                                     ).await;
                                     discovering2.store(false, Ordering::SeqCst);
                                 } else {
@@ -2133,6 +2142,11 @@ fn spawn_worker(
                                     let accounts_before = settings.accounts.clone();
                                     antigravity::set_quota(&mut settings, report);
                                     reconcile_live_accounts(&mut records, &mut settings, false);
+                                    if let Some(record) = records.iter_mut().find(|record| {
+                                        record.provider_id == antigravity::ID && antigravity::is_manual_home(&record.home)
+                                    }) {
+                                        record.last_error = None;
+                                    }
                                     if settings.accounts != accounts_before && let Err(error) = config::save(&settings) {
                                         eprintln!("settings: could not save imported Antigravity account: {error}");
                                     }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.9 — 2026-12-03
+
+- Use the official `agy usage --json` command for standalone and T3 Code Antigravity accounts.
+- Update the dashboard as soon as an Antigravity report arrives, including imports from older CLI versions and status lines.
+
 ## 0.5.8 — 2026-12-01
 
 - Overlap Antigravity CLI refreshes with Codex and run up to two Antigravity profile checks concurrently while keeping Codex RPC refreshes serialized, cutting multi-account refresh times roughly in half.
