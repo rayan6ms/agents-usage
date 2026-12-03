@@ -2,21 +2,23 @@ use crate::config::{self, AppConfig};
 use crate::discovery;
 use crate::domain::{RateWindow, UsageSnapshot};
 use crate::providers::{ProviderCandidate, ProviderError, ProviderReading};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 pub const ID: &str = "antigravity";
 pub const IMPORT_COMMAND: &str =
-    "agy -p /usage --output-format json | agents-usage --import-antigravity-usage";
+    "agy usage --json | agents-usage --import-antigravity-usage";
+const REPORT_FILE: &str = "antigravity-usage.json";
 const PROFILE_DIR: &str = "antigravity-acp";
 const TOKEN_FILE: &str = "antigravity-oauth-token";
 const SETTINGS_FILE: &str = "settings.json";
@@ -44,6 +46,7 @@ struct QuotaWindow {
 enum CliRefreshError {
     NotFound,
     AuthRequired,
+    UpdateRequired,
     Failed(String),
 }
 
@@ -75,7 +78,7 @@ impl SavedQuota {
     fn parse(bytes: &[u8], now: i64) -> Result<(Self, bool), &'static str> {
         let report: Value =
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
-                .map_err(|_| "Expected JSON from agy -p /usage --output-format json.")?;
+                .map_err(|_| "Expected quota JSON from agy usage --json.")?;
         let status_line = report.get("product").and_then(Value::as_str) == Some(ID)
             && report.get("quota").is_some_and(Value::is_object);
         let mut windows = Vec::new();
@@ -110,10 +113,11 @@ impl SavedQuota {
                     now.checked_add(seconds)
                 })
                 .filter(|time| {
-                    // Unused buckets may carry a rolling deadline one full window away.
-                    !(remaining == 1.0
-                        && bucket.get("description").is_none()
-                        && time.abs_diff(now.saturating_add(duration as i64 * 60)) <= 60)
+                    // Unused buckets can report the Unix epoch or a full rolling window.
+                    *time > 0
+                        && !(remaining == 1.0
+                            && bucket.get("description").is_none()
+                            && time.abs_diff(now.saturating_add(duration as i64 * 60)) <= 60)
                 });
             windows.push((
                 order,
@@ -474,12 +478,13 @@ impl IsolatedCliHome {
         let guard = Self::empty()?;
         let cli_dir = guard.0.join(".gemini").join("antigravity-cli");
         fs::create_dir_all(&cli_dir)?;
-        let token_link = cli_dir.join(TOKEN_FILE);
+        let token_copy = cli_dir.join(TOKEN_FILE);
+        fs::copy(&token_source, &token_copy)?;
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&token_source, &token_link)?;
-        #[cfg(target_os = "windows")]
-        std::os::windows::fs::symlink_file(&token_source, &token_link)
-            .or_else(|_| fs::hard_link(&token_source, &token_link))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(token_copy, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(guard)
     }
 
@@ -545,7 +550,39 @@ fn read_t3_cache_for_profile(profile: &Path) -> Option<SavedQuota> {
 }
 
 fn report_path() -> PathBuf {
-    config::config_path().with_file_name("antigravity-usage.json")
+    config::app_config_dir().join(REPORT_FILE)
+}
+
+pub fn watch_report(
+    directory: &Path,
+    on_change: impl Fn() + Send + 'static,
+) -> notify::Result<RecommendedWatcher> {
+    fs::create_dir_all(directory).map_err(notify::Error::io)?;
+    let directory = directory.canonicalize().map_err(notify::Error::io)?;
+    let report = directory.join(REPORT_FILE);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| match event {
+        Ok(event) if event.need_rescan() || !event.kind.is_access() && event.paths.contains(&report) => on_change(),
+        Err(_) => on_change(),
+        _ => {}
+    })?;
+    // Atomic replacement gives the report a new inode, so watch its directory.
+    watcher.watch(&directory, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
+fn report_lock() -> io::Result<File> {
+    let directory = config::app_config_dir();
+    fs::create_dir_all(&directory)?;
+    let mut options = File::options();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(directory.join("antigravity-usage.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn write_report(report: &SavedQuota) -> Result<(), String> {
@@ -625,6 +662,7 @@ pub fn has_live_source() -> bool {
 }
 
 pub fn clear_report() -> io::Result<()> {
+    let _lock = report_lock()?;
     match fs::remove_file(report_path()) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -640,9 +678,10 @@ pub fn import_report(input: impl Read) -> Result<(), String> {
     if bytes.len() as u64 > MAX_REPORT_BYTES {
         return Err("The Antigravity report is too large.".into());
     }
-    let previous = read_report();
     let (mut report, status_line) =
         SavedQuota::parse(&bytes, chrono::Utc::now().timestamp()).map_err(str::to_owned)?;
+    let _lock = report_lock().map_err(|_| "Could not lock the Antigravity report.")?;
+    let previous = read_report();
     report = report.with_fallback_metadata(previous.as_ref());
     // The official status hook may repeat a payload frequently while typing.
     // Avoid rewriting an unchanged snapshot or making it look freshly fetched.
@@ -710,20 +749,26 @@ fn locate_agy_executable() -> Option<PathBuf> {
     None
 }
 
+async fn read_bounded(pipe: impl AsyncRead + Unpin, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.take(limit + 1).read_to_end(&mut bytes).await?;
+    Ok(bytes)
+}
+
 async fn run_agy_usage_cli(
     executable: &Path,
     isolated_home: Option<&Path>,
     working_dir: &Path,
-) -> Result<Vec<u8>, CliRefreshError> {
+) -> Result<SavedQuota, CliRefreshError> {
     let mut command = Command::new(executable);
     command
-        .args(["-p", "/usage", "--output-format", "json"])
+        .args(["usage", "--json"])
         .current_dir(working_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env_remove("AGY_ACP_FORCE_FILE_STORAGE")
         .env_remove("GEMINI_HOME")
         .env_remove("ANTIGRAVITY_GEMINI_DIR")
@@ -744,81 +789,40 @@ async fn run_agy_usage_cli(
     if let Some(home) = isolated_home {
         command
             .env("HOME", home)
-            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
-            .env_remove("SSH_CONNECTION")
+            // Otherwise the standalone command can prefer the shared desktop keyring.
+            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+            .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
             .env_remove("SSH_CLIENT")
             .env_remove("SSH_TTY");
         #[cfg(target_os = "windows")]
         command.env("USERPROFILE", home);
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| CliRefreshError::Failed(format!("Could not start agy: {error}")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| CliRefreshError::Failed("Could not read agy output.".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| CliRefreshError::Failed("Could not read agy diagnostics.".into()))?;
+    let (status, stdout, stderr) = tokio::time::timeout(CLI_REFRESH_TIMEOUT, async {
+        let mut child = command.spawn()?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        tokio::try_join!(child.wait(), read_bounded(stdout, MAX_REPORT_BYTES), read_bounded(stderr, 16 * 1024))
+    }).await
+        .map_err(|_| CliRefreshError::Failed("Antigravity CLI timed out; showing the last update".into()))?
+        .map_err(|_| CliRefreshError::Failed("Could not run the Antigravity CLI.".into()))?;
 
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        stdout
-            .take(MAX_REPORT_BYTES + 1)
-            .read_to_end(&mut buf)
-            .await
-            .map(|_| buf)
-    });
-
-    let stderr_watch = async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.contains("Authentication required") || line.contains("visit the URL to log in")
-            {
-                return true;
-            }
-        }
-        false
-    };
-
-    let run = async {
-        tokio::pin!(stderr_watch);
-        let auth_prompted = tokio::select! {
-            prompted = &mut stderr_watch => prompted,
-            status = child.wait() => {
-                let _ = status;
-                false
-            }
-        };
-        if auth_prompted {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+        if stderr.contains("please sign in") || stderr.contains("authentication required") {
             return Err(CliRefreshError::AuthRequired);
         }
-        let _ = child.wait().await;
-        let output = stdout_task
-            .await
-            .map_err(|_| CliRefreshError::Failed("Antigravity CLI reader failed.".into()))?
-            .map_err(|error| CliRefreshError::Failed(format!("Could not read agy output: {error}")))?;
-        if output.len() as u64 > MAX_REPORT_BYTES {
-            return Err(CliRefreshError::Failed("The Antigravity report is too large.".into()));
+        if stderr.contains("unexpected argument \"usage\"") {
+            return Err(CliRefreshError::UpdateRequired);
         }
-        Ok(output)
-    };
-
-    match tokio::time::timeout(CLI_REFRESH_TIMEOUT, run).await {
-        Ok(result) => result,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(CliRefreshError::Failed(
-                "Antigravity CLI timed out; showing the last update".into(),
-            ))
-        }
+        return Err(CliRefreshError::Failed("Antigravity CLI could not refresh quota.".into()));
     }
+    if stdout.len() as u64 > MAX_REPORT_BYTES {
+        return Err(CliRefreshError::Failed("The Antigravity report is too large.".into()));
+    }
+    SavedQuota::parse(&stdout, chrono::Utc::now().timestamp())
+        .map(|(report, _)| report)
+        .map_err(|error| CliRefreshError::Failed(error.into()))
 }
 
 async fn fetch_t3_plan_tier(executable: &Path, profile: &Path) -> Option<String> {
@@ -912,7 +916,7 @@ async fn fetch_t3_plan_tier(executable: &Path, profile: &Path) -> Option<String>
 }
 
 /// Refresh one T3 Code Antigravity profile by invoking the official CLI against
-/// an isolated temporary HOME linked to that profile's token file. Never reads
+/// an isolated temporary HOME with a copy of that profile's token file. Never reads
 /// OAuth access/refresh tokens or calls Google quota endpoints directly.
 pub async fn read_t3_account(
     profile: &Path,
@@ -931,9 +935,7 @@ pub async fn read_t3_account(
         let output = run_agy_usage_cli(&executable, Some(isolated.path()), isolated.path()).await;
         drop(isolated);
         match output {
-            Ok(bytes) => {
-                let (mut report, _) = SavedQuota::parse(&bytes, chrono::Utc::now().timestamp())
-                    .map_err(|error| ProviderError::Message(error.to_owned()))?;
+            Ok(mut report) => {
                 report.email = Some(email);
                 if report.plan.is_none() {
                     report.plan = cached_plan;
@@ -970,6 +972,9 @@ pub async fn read_t3_account(
         CliRefreshError::NotFound => {
             "Antigravity CLI was not found; open Antigravity in T3 Code or install agy".into()
         }
+        CliRefreshError::UpdateRequired => {
+            "Update the Antigravity provider in T3 Code to CLI 1.5.22 or newer to refresh quota".into()
+        }
         CliRefreshError::Failed(message) => message,
     }))
 }
@@ -990,17 +995,17 @@ pub async fn refresh_live(previous: Option<SavedQuota>) -> Option<Result<SavedQu
                 .map(IsolatedCliHome::path)
                 .unwrap_or(fallback_cwd.as_path());
             match run_agy_usage_cli(&executable, None, working_dir).await {
-                Ok(bytes) => {
-                    match SavedQuota::parse(&bytes, chrono::Utc::now().timestamp()) {
-                        Ok((parsed, _)) => {
-                            let report = parsed.with_fallback_metadata(fallback_meta);
-                            if let Err(error) = write_report(&report) {
-                                eprintln!("antigravity: {error}");
-                            }
-                            return Some(Ok(report));
-                        }
-                        Err(error) => CliRefreshError::Failed(error.to_owned()),
+                Ok(parsed) => {
+                    let report = parsed.with_fallback_metadata(fallback_meta);
+                    let Ok(_lock) = report_lock() else {
+                        return Some(Err("Could not lock the Antigravity report.".into()));
+                    };
+                    let current = read_report();
+                    // An import or clear can arrive while the CLI runs.
+                    if current != saved {
+                        return current.map(Ok);
                     }
+                    return Some(write_report(&report).map(|()| report));
                 }
                 Err(error) => error,
             }
@@ -1017,6 +1022,9 @@ pub async fn refresh_live(previous: Option<SavedQuota>) -> Option<Result<SavedQu
         CliRefreshError::NotFound => None,
         CliRefreshError::AuthRequired => Some(Err(
             "Sign in to the Antigravity CLI (agy) to refresh live quota".into(),
+        )),
+        CliRefreshError::UpdateRequired => Some(Err(
+            "Update Antigravity CLI to 1.5.22 or newer to refresh live quota".into(),
         )),
         CliRefreshError::Failed(message) => Some(Err(message)),
     }
@@ -1083,6 +1091,7 @@ mod tests {
         let payload = json!({"status":"SUCCESS", "command":{"name":"usage", "data":{"groups":[{"name":"Gemini Models","buckets":[
             {"id":"gemini-weekly","remaining_fraction":0.75,"reset_time":"2026-11-23T03:00:00Z"},
             {"id":"gemini-5h","remaining_fraction":0.0},
+            {"id":"3p-5h","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"},
             {"id":"3p-weekly","remaining_fraction":1.0,"disabled":true}
         ]}]}}});
         let (report, status_line) =
@@ -1090,10 +1099,36 @@ mod tests {
         assert!(!status_line);
         let usage = report.snapshot();
         assert_eq!(usage.email, None);
-        assert_eq!(usage.windows.len(), 2);
+        assert_eq!(usage.windows.len(), 3);
         assert_eq!(usage.windows[0].used_percent, 100.0);
-        assert_eq!(usage.windows[1].used_percent, 25.0);
-        assert_eq!(usage.windows[1].resets_at, Some(1795402800));
+        assert_eq!(usage.windows[1].resets_at, None);
+        assert_eq!(usage.windows[2].used_percent, 25.0);
+        assert_eq!(usage.windows[2].resets_at, Some(1795402800));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_observes_atomic_import_replacements_and_removal() {
+        let directory = IsolatedCliHome::empty().unwrap();
+        let report = directory.path().join(REPORT_FILE);
+        let watched = report.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watcher = watch_report(directory.path(), move || {
+            let _ = tx.send(fs::read(&watched).ok());
+        }).unwrap();
+        let expect = |value: Option<&[u8]>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let observed = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+                if observed.as_deref() == value { break; }
+            }
+        };
+        for bytes in [b"first".as_slice(), b"second".as_slice()] {
+            config::atomic_write(&report, bytes).unwrap();
+            expect(Some(bytes));
+        }
+        fs::remove_file(&report).unwrap();
+        expect(None);
     }
 
     #[test]
@@ -1193,8 +1228,11 @@ mod tests {
 
         let isolated = IsolatedCliHome::for_profile(&profile_a).unwrap();
         let tmp_path = isolated.path().to_path_buf();
-        let linked = tmp_path.join(".gemini").join("antigravity-cli").join(TOKEN_FILE);
-        assert!(linked.exists());
+        let copied = tmp_path.join(".gemini").join("antigravity-cli").join(TOKEN_FILE);
+        let original = profile_a.join(PROFILE_DIR).join(TOKEN_FILE);
+        assert_eq!(fs::read(&copied).unwrap(), fs::read(&original).unwrap());
+        fs::write(copied, "temporary token refresh").unwrap();
+        assert_eq!(local_email(&profile_a).as_deref(), Some("first@example.com"));
         drop(isolated);
         assert!(!tmp_path.exists());
         assert!(profile_a.join(PROFILE_DIR).join(TOKEN_FILE).is_file());

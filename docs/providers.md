@@ -10,7 +10,7 @@ Agents Usage discovers providers from the same local state their official comman
 | [OpenCode Go](https://dev.opencode.ai/docs/go/) | OpenCode with an active `opencode-go` connection | `opencode.ai/zen/go/v1/usage` | Rolling 5-hour, weekly, and monthly windows |
 | [Anthropic Claude](https://code.claude.com/docs/en/statusline) | Claude Code subscription sign-in | Anthropic OAuth usage endpoint used by Claude Code | Session, weekly, and any model-scoped windows returned for the account |
 | [Google Gemini](https://github.com/google-gemini/gemini-cli) | Gemini CLI Google OAuth sign-in | Gemini Code Assist `retrieveUserQuota` | Every model quota bucket and its reset time |
-| [Google Antigravity](https://antigravity.google/docs/cli/commands/usage) | Signed in to Google’s standalone Antigravity CLI (`agy`) or T3 Code | Official `agy -p /usage --output-format json` CLI, T3 Code’s local status cache, or stdin import | Reported quota windows and reset times |
+| [Google Antigravity](https://antigravity.google/docs/cli/commands/usage) | Signed in to Google’s Antigravity CLI (`agy`) 1.5.22+ or T3 Code | Official `agy usage --json` command, T3 Code’s local status cache, or stdin import | Reported quota windows and reset times |
 | [Cursor](https://docs.cursor.com/en/cli/reference/authentication) | Cursor Agent CLI on `PATH`, signed in | Cursor's authenticated usage-summary endpoint | Included, Auto, and API usage; individual and team-plan fallbacks |
 | [xAI Grok](https://x.ai/news/grok-build-cli) | Grok CLI sign-in | Grok CLI's authenticated billing endpoint | Included-credit usage and the returned weekly or monthly period |
 
@@ -35,15 +35,15 @@ The Gemini adapter refreshes an expired access token with the installed-applicat
 Agents Usage keeps Antigravity quota up to date without reading Google OAuth tokens or calling Google quota endpoints directly:
 
 1. **T3 Code Antigravity accounts:** Agents Usage automatically discovers every personal Google Antigravity sign-in configured in T3 Code (`~/.t3/userdata/providers/antigravity/*`), tracks each account separately, and refreshes each profile through the official Antigravity CLI in an isolated temporary environment.
-2. **Official standalone Antigravity CLI (`agy`):** When Google’s standalone `agy` CLI is installed and signed in (and no T3 Code profiles cover it), opening the tray or pressing **Refresh** runs `agy -p /usage --output-format json` non-interactively (never launching a browser login flow) and updates the dashboard and phone companion with the reported windows and reset times.
+2. **Official standalone Antigravity CLI (`agy`):** When Google’s standalone `agy` CLI 1.5.22 or later is signed in (and no T3 Code profiles cover it), opening the tray or pressing **Refresh** runs `agy usage --json` and updates the dashboard and phone companion. Opening the tray checks Antigravity quota at most once every five minutes. Manual **Refresh** bypasses that interval.
 3. **T3 Code local cache:** When T3 Code’s non-secret provider status cache (`~/.t3/caches/*.json`) holds fresher `usageLimits`, Agents Usage can also adopt those readings.
 4. **Manual or status-line import:** You can still pipe a report directly at any time:
 
 ```sh
-agy -p /usage --output-format json | agents-usage --import-antigravity-usage
+agy usage --json | agents-usage --import-antigravity-usage
 ```
 
-In Agents Usage, **Settings → Antigravity quota → Copy import command** copies this command. If you use the standalone Antigravity CLI interactively, its [documented status line](https://antigravity.google/docs/cli/statusline/) can also send quota to `agents-usage --import-antigravity-usage --quiet`. Whichever source has the newest timestamp wins, while preserving known account identity and plan metadata. A failed refresh keeps the previous reading visible.
+In Agents Usage, **Settings → Antigravity quota → Copy import command** copies this command. Older CLI versions can still use `agy -p /usage --output-format json` as the input. The app watches for incoming reports so the dashboard can update immediately. The CLI’s [documented status line](https://antigravity.google/docs/cli/statusline/) can also send quota to `agents-usage --import-antigravity-usage --quiet`. A failed refresh keeps the previous reading visible.
 
 ## Troubleshooting
 
