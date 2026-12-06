@@ -6,7 +6,7 @@ Agents Usage discovers providers from the same local state their official comman
 
 | Provider | Prerequisite | Quota source | Supported result |
 | --- | --- | --- | --- |
-| [OpenAI Codex](https://developers.openai.com/codex/app-server/) | `codex` on `PATH`, signed in | Local Codex App Server | All returned rate-limit windows and reset credits |
+| [OpenAI Codex](https://developers.openai.com/codex/app-server/) | `codex` on `PATH`, signed in | Pooled HTTPS for routine file-backed sign-ins, with local Codex App Server fallback for auth recovery, keyring/custom routing, and resets | All returned rate-limit windows and reset credits |
 | [OpenCode Go](https://dev.opencode.ai/docs/go/) | OpenCode with an active `opencode-go` connection | `opencode.ai/zen/go/v1/usage` | Rolling 5-hour, weekly, and monthly windows |
 | [Anthropic Claude](https://code.claude.com/docs/en/statusline) | Claude Code subscription sign-in | Anthropic OAuth usage endpoint used by Claude Code | Session, weekly, and any model-scoped windows returned for the account |
 | [Google Gemini](https://github.com/google-gemini/gemini-cli) | Gemini CLI Google OAuth sign-in | Gemini Code Assist `retrieveUserQuota` | Every model quota bucket and its reset time |
@@ -26,16 +26,16 @@ Cursor and Grok do not currently document these usage endpoints as stable public
 
 ## Authentication and privacy
 
-OpenAI Codex is queried through its local App Server, so Agents Usage never reads its token. The other providers do not expose an equivalent local usage service; for them Agents Usage reads the existing CLI credential only in memory and sends it solely to that provider's first-party HTTPS quota endpoint. Credentials are never included in the usage cache, mobile API, logs, or phone companion.
+OpenAI Codex reads routine file-backed sign-ins directly over HTTPS and falls back to its local App Server for token refresh, keyring/custom routing, and reset redemption. The other providers do not expose an equivalent local usage service; for them Agents Usage reads the existing CLI credential only in memory and sends it solely to that provider's first-party HTTPS quota endpoint. Credentials are never included in the usage cache, mobile API, logs, or phone companion.
 
-The Gemini adapter refreshes an expired access token with the installed-application OAuth client published by Gemini CLI, without changing the CLI's credential file. Claude asks the installed Claude CLI to validate/refresh its sign-in before reading usage. On macOS it supports Claude Code's Keychain-backed credential as well as its configuration file. Grok delegates expired-session refresh to its installed CLI and then rereads the credential; Cursor reports an expired sign-in without modifying it.
+The Gemini adapter refreshes an expired access token with the installed-application OAuth client published by Gemini CLI, without changing the CLI's credential file. Claude only asks the installed Claude CLI to validate/refresh its sign-in when its cached token is missing, expiring, or rejected. On macOS it supports Claude Code's Keychain-backed credential as well as its configuration file. Grok delegates expired-session refresh to its installed CLI and then rereads the credential; Cursor reports an expired sign-in without modifying it.
 
 ## Google Antigravity quota
 
 Agents Usage keeps Antigravity quota up to date without reading Google OAuth tokens or calling Google quota endpoints directly:
 
-1. **T3 Code Antigravity accounts:** Agents Usage automatically discovers every personal Google Antigravity sign-in configured in T3 Code (`~/.t3/userdata/providers/antigravity/*`), tracks each account separately, and refreshes each profile through the official Antigravity CLI in an isolated temporary environment.
-2. **Official standalone Antigravity CLI (`agy`):** When Google’s standalone `agy` CLI 1.5.22 or later is signed in (and no T3 Code profiles cover it), opening the tray or pressing **Refresh** runs `agy usage --json` and updates the dashboard and phone companion. Opening the tray checks Antigravity quota at most once every five minutes. Manual **Refresh** bypasses that interval.
+1. **T3 Code Antigravity accounts:** Agents Usage automatically discovers every personal Google Antigravity sign-in configured in T3 Code (`~/.t3/userdata/providers/antigravity/*`), tracks each account separately, and refreshes each profile through the official Antigravity CLI in a warm per-profile isolated home (copying the profile token for the duration of the command and removing the copy immediately afterward).
+2. **Official standalone Antigravity CLI (`agy`):** When Google’s standalone `agy` CLI 1.5.22 or later is signed in (and no T3 Code profiles cover it), opening the tray or pressing **Refresh** runs `agy usage --json` and updates the dashboard and phone companion.
 3. **T3 Code local cache:** When T3 Code’s non-secret provider status cache (`~/.t3/caches/*.json`) holds fresher `usageLimits`, Agents Usage can also adopt those readings.
 4. **Manual or status-line import:** You can still pipe a report directly at any time:
 

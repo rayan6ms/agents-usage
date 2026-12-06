@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.10 — 2026-12-05
+
+- Embed Noto Sans consistently in Linux CI and portable release builds instead of falling back to DejaVu Sans.
+- Read routine file-backed Codex usage and reset credits over pooled HTTPS, falling back to `codex app-server` only when needed for auth recovery, keyring/custom routing, or reset redemption.
+- Speed up multi-provider refreshes with a shared HTTP client pool, higher HTTPS refresh concurrency, Gemini project caching, lazy Claude/Grok CLI auth refreshes, cached CLI version lookups, and batched usage-cache writes.
+- Reuse a warm per-profile isolated home for T3 Code Antigravity `agy usage --json` checks (cleaning up the temporary token copy on exit) and remove the 5-minute tray-open Antigravity throttle.
+
 ## 0.5.9 — 2026-12-03
 
 - Use the official `agy usage --json` command for standalone and T3 Code Antigravity accounts.

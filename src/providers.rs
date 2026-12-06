@@ -8,13 +8,15 @@ use base64::Engine;
 use chrono::DateTime;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 pub const OPENAI: &str = "openai";
 pub const OPENCODE: &str = "opencode";
@@ -208,17 +210,11 @@ pub fn is_marked(provider_id: &str, home: &Path) -> bool {
     }
 }
 
-pub async fn read_account(
-    candidate: &ProviderCandidate,
-    codex_path: Option<&Path>,
-) -> Result<ProviderReading, ProviderError> {
-    read_account_with_plan(candidate, codex_path, None).await
-}
-
 pub async fn read_account_with_plan(
     candidate: &ProviderCandidate,
     codex_path: Option<&Path>,
     cached_plan: Option<String>,
+    cli_semaphore: &Semaphore,
 ) -> Result<ProviderReading, ProviderError> {
     match candidate.provider_id.as_str() {
         OPENAI => {
@@ -226,16 +222,17 @@ pub async fn read_account_with_plan(
                 ProviderError::Message("Codex is not installed or is not available on PATH".into())
             })?;
             Ok(ProviderReading {
-                snapshot: codex::read_openai_account(codex_path, &candidate.home).await?,
+                snapshot: codex::read_openai_account(codex_path, &candidate.home, cli_semaphore)
+                    .await?,
                 notice: None,
             })
         }
         OPENCODE => read_opencode_go(&candidate.home).await,
-        ANTHROPIC => read_claude(&candidate.home).await,
+        ANTHROPIC => read_claude(&candidate.home, cli_semaphore).await,
         GOOGLE => read_gemini(&candidate.home).await,
         antigravity::ID => antigravity::read_t3_account(&candidate.home, cached_plan).await,
         CURSOR => read_cursor(&candidate.home).await,
-        XAI => read_grok(&candidate.home).await,
+        XAI => read_grok(&candidate.home, cli_semaphore).await,
         _ => Err(ProviderError::Message(
             "This provider is not supported".into(),
         )),
@@ -243,11 +240,47 @@ pub async fn read_account_with_plan(
 }
 
 pub(crate) fn http_client(provider: &'static str) -> Result<Client, ProviderError> {
-    Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .user_agent(concat!("agents-usage/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|source| ProviderError::Request { provider, source })
+    let build = || {
+        Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .user_agent(concat!("agents-usage/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|source| ProviderError::Request { provider, source })
+    };
+    #[cfg(test)]
+    {
+        build()
+    }
+    #[cfg(not(test))]
+    {
+        static CLIENT: OnceLock<Client> = OnceLock::new();
+        if let Some(client) = CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let client = build()?;
+        Ok(CLIENT.get_or_init(|| client).clone())
+    }
+}
+
+fn cached_gemini_project(key: &str) -> Option<String> {
+    gemini_project_cache().lock().ok()?.get(key).cloned()
+}
+
+fn store_gemini_project(key: String, project: String) {
+    if let Ok(mut cache) = gemini_project_cache().lock() {
+        cache.insert(key, project);
+    }
+}
+
+fn invalidate_gemini_project(key: &str) {
+    if let Ok(mut cache) = gemini_project_cache().lock() {
+        cache.remove(key);
+    }
+}
+
+fn gemini_project_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn read_json(path: &Path, label: &str) -> Result<Value, ProviderError> {
@@ -407,32 +440,47 @@ fn normalize_opencode_usage(value: &Value, now: i64) -> Vec<RateWindow> {
     windows
 }
 
-async fn read_claude(home: &Path) -> Result<ProviderReading, ProviderError> {
-    let credentials_path = home.join(".credentials.json");
-    let user_home =
-        discovery::user_home().unwrap_or_else(|| home.parent().unwrap_or(home).to_path_buf());
-    if let Some(executable) = locate_user_executable(&["claude"], &user_home) {
-        let mut command = Command::new(executable);
-        command
-            .args(["auth", "status", "--json"])
-            .env("CLAUDE_CONFIG_DIR", home)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let _ = tokio::time::timeout(Duration::from_secs(8), command.status()).await;
-    }
-    let credentials = read_claude_credentials(&credentials_path).await?;
-    let access_token = credentials
+fn claude_access_token(credentials: &Value) -> Option<&str> {
+    credentials
         .pointer("/claudeAiOauth/accessToken")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            ProviderError::Message("Sign in to Claude Code with a Claude subscription first".into())
-        })?;
-    let email = claude_email(home);
-    let client = http_client("Claude")?;
-    let response = client
+}
+
+fn claude_token_needs_refresh(credentials: &Value, now_unix: i64) -> bool {
+    if claude_access_token(credentials).is_none() {
+        return true;
+    }
+    timestamp(credentials.pointer("/claudeAiOauth/expiresAt"))
+        .is_some_and(|expiry| expiry <= now_unix.saturating_add(60))
+}
+
+async fn refresh_claude_with_cli(home: &Path, cli_semaphore: &Semaphore) -> bool {
+    let user_home =
+        discovery::user_home().unwrap_or_else(|| home.parent().unwrap_or(home).to_path_buf());
+    let Some(executable) = locate_user_executable(&["claude"], &user_home) else {
+        return false;
+    };
+    let Ok(_permit) = cli_semaphore.acquire().await else {
+        return false;
+    };
+    let mut command = Command::new(executable);
+    command
+        .args(["auth", "status", "--json"])
+        .env("CLAUDE_CONFIG_DIR", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(Duration::from_secs(8), command.status()).await;
+    true
+}
+
+async fn claude_usage_get(
+    client: &Client,
+    access_token: &str,
+) -> Result<reqwest::Response, ProviderError> {
+    client
         .get(CLAUDE_USAGE_URL)
         .bearer_auth(access_token)
         .header("anthropic-beta", "oauth-2025-04-20")
@@ -441,7 +489,36 @@ async fn read_claude(home: &Path) -> Result<ProviderReading, ProviderError> {
         .map_err(|source| ProviderError::Request {
             provider: "Claude",
             source,
-        })?;
+        })
+}
+
+async fn read_claude(home: &Path, cli_semaphore: &Semaphore) -> Result<ProviderReading, ProviderError> {
+    let credentials_path = home.join(".credentials.json");
+    let now = chrono::Utc::now().timestamp();
+    let mut refreshed_with_cli = false;
+    let credentials = match read_claude_credentials(&credentials_path).await {
+        Ok(credentials) if !claude_token_needs_refresh(&credentials, now) => credentials,
+        _ => {
+            refreshed_with_cli = refresh_claude_with_cli(home, cli_semaphore).await;
+            read_claude_credentials(&credentials_path).await?
+        }
+    };
+    let access_token = claude_access_token(&credentials).ok_or_else(|| {
+        ProviderError::Message("Sign in to Claude Code with a Claude subscription first".into())
+    })?;
+    let email = claude_email(home);
+    let client = http_client("Claude")?;
+    let mut response = claude_usage_get(&client, access_token).await?;
+    if matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) && !refreshed_with_cli
+        && refresh_claude_with_cli(home, cli_semaphore).await
+        && let Ok(refreshed) = read_claude_credentials(&credentials_path).await
+        && let Some(refreshed_token) = claude_access_token(&refreshed)
+    {
+        response = claude_usage_get(&client, refreshed_token).await?;
+    }
     if response.status() == StatusCode::TOO_MANY_REQUESTS {
         return Err(ProviderError::Message(
             "Claude temporarily limited usage checks; showing the last update".into(),
@@ -622,40 +699,58 @@ async fn read_gemini(home: &Path) -> Result<ProviderReading, ProviderError> {
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ProviderError::Message("Sign in to Gemini CLI with Google first".into()))?;
     let client = http_client("Gemini")?;
+    let email = gemini_email(home);
     let project_from_environment = std::env::var("GOOGLE_CLOUD_PROJECT")
         .or_else(|_| std::env::var("GOOGLE_CLOUD_PROJECT_ID"))
-        .ok();
-    let mut metadata = json!({
-        "ideType": "IDE_UNSPECIFIED",
-        "platform": "PLATFORM_UNSPECIFIED",
-        "pluginType": "GEMINI"
-    });
-    if let Some(project) = project_from_environment.as_deref() {
-        metadata["duetProject"] = json!(project);
-    }
-    let mut load_request = json!({"metadata": metadata});
-    if let Some(project) = project_from_environment.as_deref() {
-        load_request["cloudaicompanionProject"] = json!(project);
-    }
-    let load = google_post(&client, &access_token, "loadCodeAssist", load_request).await?;
-    let project = project_from_environment
-        .or_else(|| {
-            load.get("cloudaicompanionProject")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .ok_or_else(|| {
-            ProviderError::Message(
-                "Gemini could not determine the signed-in Code Assist project".into(),
-            )
-        })?;
-    let quota = google_post(
-        &client,
-        &access_token,
-        "retrieveUserQuota",
-        json!({"project": project}),
-    )
-    .await?;
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let cache_key = format!(
+        "native:{}:{}",
+        crate::canonical_id(home),
+        email.as_deref().unwrap_or("")
+    );
+    let quota = if let Some(project) = project_from_environment {
+        google_post(
+            &client,
+            &access_token,
+            "retrieveUserQuota",
+            json!({"project": project}),
+        )
+        .await?
+    } else if let Some(cached_project) = cached_gemini_project(&cache_key) {
+        match google_post(
+            &client,
+            &access_token,
+            "retrieveUserQuota",
+            json!({"project": cached_project}),
+        )
+        .await
+        {
+            Ok(quota) => quota,
+            Err(_) => {
+                invalidate_gemini_project(&cache_key);
+                let project = load_gemini_project(&client, &access_token).await?;
+                store_gemini_project(cache_key, project.clone());
+                google_post(
+                    &client,
+                    &access_token,
+                    "retrieveUserQuota",
+                    json!({"project": project}),
+                )
+                .await?
+            }
+        }
+    } else {
+        let project = load_gemini_project(&client, &access_token).await?;
+        store_gemini_project(cache_key, project.clone());
+        google_post(
+            &client,
+            &access_token,
+            "retrieveUserQuota",
+            json!({"project": project}),
+        )
+        .await?
+    };
     let windows = normalize_gemini_quota(&quota);
     if windows.is_empty() {
         return Err(ProviderError::Message(
@@ -663,9 +758,29 @@ async fn read_gemini(home: &Path) -> Result<ProviderReading, ProviderError> {
         ));
     }
     Ok(ProviderReading {
-        snapshot: snapshot(gemini_email(home), Some("Gemini"), windows),
+        snapshot: snapshot(email, Some("Gemini"), windows),
         notice: None,
     })
+}
+
+async fn load_gemini_project(client: &Client, access_token: &str) -> Result<String, ProviderError> {
+    let load_request = json!({
+        "metadata": {
+            "ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "GEMINI"
+        }
+    });
+    let load = google_post(client, access_token, "loadCodeAssist", load_request).await?;
+    load.get("cloudaicompanionProject")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ProviderError::Message(
+                "Gemini could not determine the signed-in Code Assist project".into(),
+            )
+        })
 }
 
 async fn read_gemini_credentials(home: &Path) -> Result<Value, ProviderError> {
@@ -1172,7 +1287,7 @@ fn used_ratio(value: &Value) -> Option<f64> {
     Some(used.max(0.0) / limit * 100.0)
 }
 
-async fn read_grok(home: &Path) -> Result<ProviderReading, ProviderError> {
+async fn read_grok(home: &Path, cli_semaphore: &Semaphore) -> Result<ProviderReading, ProviderError> {
     let user_home =
         discovery::user_home().unwrap_or_else(|| home.parent().unwrap_or(home).to_path_buf());
     let executable = locate_user_executable(&["grok"], &user_home)
@@ -1185,7 +1300,7 @@ async fn read_grok(home: &Path) -> Result<ProviderReading, ProviderError> {
         .expires_at
         .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp())
     {
-        refresh_grok_with_cli(&executable, home).await?;
+        refresh_grok_with_cli(&executable, home, cli_semaphore).await?;
         credential = select_grok_credential(&read_json(&auth_path, "Grok")?)
             .ok_or_else(|| ProviderError::Message("Sign in with `grok login` first".into()))?;
         if credential
@@ -1204,26 +1319,22 @@ async fn read_grok(home: &Path) -> Result<ProviderReading, ProviderError> {
         std::env::consts::ARCH
     );
     let client = http_client("Grok")?;
-    let mut response = grok_get(
-        &client,
-        &credential,
-        GROK_BILLING_URL,
-        &version,
-        &user_agent,
-    )
-    .await?;
+    let (billing_result, settings_result) = tokio::join!(
+        grok_get(&client, &credential, GROK_BILLING_URL, &version, &user_agent),
+        grok_get(&client, &credential, GROK_SETTINGS_URL, &version, &user_agent),
+    );
+    let mut response = billing_result?;
+    let mut settings_response = settings_result.ok();
     if response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN {
-        refresh_grok_with_cli(&executable, home).await?;
+        refresh_grok_with_cli(&executable, home, cli_semaphore).await?;
         credential = select_grok_credential(&read_json(&auth_path, "Grok")?)
             .ok_or_else(|| ProviderError::Message("Sign in with `grok login` first".into()))?;
-        response = grok_get(
-            &client,
-            &credential,
-            GROK_BILLING_URL,
-            &version,
-            &user_agent,
-        )
-        .await?;
+        let (retry_billing, retry_settings) = tokio::join!(
+            grok_get(&client, &credential, GROK_BILLING_URL, &version, &user_agent),
+            grok_get(&client, &credential, GROK_SETTINGS_URL, &version, &user_agent),
+        );
+        response = retry_billing?;
+        settings_response = retry_settings.ok();
         if response.status() == StatusCode::UNAUTHORIZED
             || response.status() == StatusCode::FORBIDDEN
         {
@@ -1255,16 +1366,8 @@ async fn read_grok(home: &Path) -> Result<ProviderReading, ProviderError> {
             "Grok returned no usable included-credit quota".into(),
         ));
     }
-    let plan = match grok_get(
-        &client,
-        &credential,
-        GROK_SETTINGS_URL,
-        &version,
-        &user_agent,
-    )
-    .await
-    {
-        Ok(response) if response.status().is_success() => {
+    let plan = match settings_response {
+        Some(response) if response.status().is_success() => {
             response.json::<Value>().await.ok().and_then(|value| {
                 value
                     .get("subscription_tier_display")
@@ -1291,7 +1394,16 @@ struct GrokCredential {
     expires_at: Option<i64>,
 }
 
-async fn refresh_grok_with_cli(executable: &Path, home: &Path) -> Result<(), ProviderError> {
+async fn refresh_grok_with_cli(
+    executable: &Path,
+    home: &Path,
+    cli_semaphore: &Semaphore,
+) -> Result<(), ProviderError> {
+    let Ok(_permit) = cli_semaphore.acquire().await else {
+        return Err(ProviderError::Message(
+            "Grok authentication refresh was interrupted".into(),
+        ));
+    };
     let mut command = Command::new(executable);
     command
         .arg("models")
@@ -1431,7 +1543,18 @@ fn normalize_grok_usage(value: &Value) -> Vec<RateWindow> {
     }]
 }
 
+type CliVersionCache = Mutex<HashMap<(PathBuf, Option<SystemTime>), String>>;
+
 async fn cli_version(executable: &Path, fallback: &str) -> String {
+    static CACHE: OnceLock<CliVersionCache> = OnceLock::new();
+    let modified = fs::metadata(executable).and_then(|meta| meta.modified()).ok();
+    let cache_key = (executable.to_path_buf(), modified);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(entries) = cache.lock()
+        && let Some(version) = entries.get(&cache_key)
+    {
+        return version.clone();
+    }
     let mut command = Command::new(executable);
     command
         .arg("--version")
@@ -1439,7 +1562,7 @@ async fn cli_version(executable: &Path, fallback: &str) -> String {
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(3), command.output())
+    let detected = tokio::time::timeout(Duration::from_secs(3), command.output())
         .await
         .ok()
         .and_then(Result::ok)
@@ -1456,8 +1579,16 @@ async fn cli_version(executable: &Path, fallback: &str) -> String {
                     .to_string()
                 })
         })
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| fallback.into())
+        .filter(|value| !value.is_empty());
+    if let Some(version) = detected {
+        if let Ok(mut entries) = cache.lock() {
+            entries.retain(|(path, _), _| path != executable);
+            entries.insert(cache_key, version.clone());
+        }
+        version
+    } else {
+        fallback.into()
+    }
 }
 
 fn snapshot(
@@ -1575,9 +1706,11 @@ fn executable_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_jwt_claims, decrypt_gemini_credentials, normalize_claude_usage,
+        cached_gemini_project, claude_token_needs_refresh, cli_version, decode_jwt_claims,
+        decrypt_gemini_credentials, invalidate_gemini_project, normalize_claude_usage,
         normalize_cursor_usage, normalize_gemini_quota, normalize_grok_usage,
-        normalize_opencode_usage, read_json, select_grok_credential, timestamp,
+        normalize_opencode_usage, read_json, select_grok_credential, store_gemini_project,
+        timestamp,
     };
     use aes_gcm::aead::Aead;
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -1843,5 +1976,79 @@ mod tests {
             encode(&encrypted[..split])
         );
         assert_eq!(decrypt_gemini_credentials(&stored).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn claude_token_refresh_trigger_checks_presence_and_expiry() {
+        let now = 1_700_000_000_i64;
+        assert!(!claude_token_needs_refresh(
+            &json!({"claudeAiOauth": {"accessToken": "tok", "expiresAt": (now + 3600) * 1000}}),
+            now
+        ));
+        assert!(!claude_token_needs_refresh(
+            &json!({"claudeAiOauth": {"accessToken": "tok"}}),
+            now
+        ));
+        assert!(claude_token_needs_refresh(
+            &json!({"claudeAiOauth": {"accessToken": "tok", "expiresAt": (now + 30) * 1000}}),
+            now
+        ));
+        assert!(claude_token_needs_refresh(
+            &json!({"claudeAiOauth": {"accessToken": "tok", "expiresAt": (now - 10) * 1000}}),
+            now
+        ));
+        assert!(claude_token_needs_refresh(
+            &json!({"claudeAiOauth": {"accessToken": ""}}),
+            now
+        ));
+        assert!(claude_token_needs_refresh(&json!({}), now));
+    }
+
+    #[test]
+    fn gemini_project_cache_stores_and_invalidates_per_account() {
+        let key_a = format!("test-gemini-a-{}", uuid::Uuid::new_v4());
+        let key_b = format!("test-gemini-b-{}", uuid::Uuid::new_v4());
+        assert_eq!(cached_gemini_project(&key_a), None);
+        store_gemini_project(key_a.clone(), "project-a".into());
+        store_gemini_project(key_b.clone(), "project-b".into());
+        assert_eq!(cached_gemini_project(&key_a).as_deref(), Some("project-a"));
+        assert_eq!(cached_gemini_project(&key_b).as_deref(), Some("project-b"));
+        invalidate_gemini_project(&key_a);
+        assert_eq!(cached_gemini_project(&key_a), None);
+        assert_eq!(cached_gemini_project(&key_b).as_deref(), Some("project-b"));
+        invalidate_gemini_project(&key_b);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_version_caches_by_executable_mtime_and_invalidates_on_update() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime};
+
+        let root = std::env::temp_dir().join(format!("agents-usage-cli-ver-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let bin = root.join("fake-cli");
+        let calls = root.join("calls.log");
+        let write_script = |version: &str, mtime: SystemTime| {
+            let script = format!("#!/bin/sh\necho x >> {}\necho \"tool {version}\"\n", calls.display());
+            fs::write(&bin, script).unwrap();
+            let mut perms = fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin, perms).unwrap();
+            fs::File::options().write(true).open(&bin).unwrap().set_modified(mtime).unwrap();
+        };
+
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        write_script("1.2.3", t1);
+        assert_eq!(cli_version(&bin, "0.0.0").await, "1.2.3");
+        assert_eq!(cli_version(&bin, "0.0.0").await, "1.2.3");
+        assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
+
+        let t2 = t1 + Duration::from_secs(10);
+        write_script("1.2.4", t2);
+        assert_eq!(cli_version(&bin, "0.0.0").await, "1.2.4");
+        assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 2);
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

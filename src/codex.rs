@@ -11,6 +11,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
@@ -33,6 +34,8 @@ pub enum CodexError {
     Rpc { method: String, message: String },
     #[error("Codex App Server returned an unexpected response: {0}")]
     Protocol(String),
+    #[error("Codex quota request failed: {0}")]
+    Http(#[from] reqwest::Error),
 }
 
 /// Read the non-secret identity claims from a local Codex auth file.
@@ -71,6 +74,11 @@ impl CodexError {
             // A short-lived App Server child can race with transient local/transport
             // failures. Reads are safe to retry because they have no side effects.
             Self::Io(_) | Self::Timeout(_) | Self::Exited(_) => true,
+            Self::Http(error) => {
+                error.is_timeout()
+                    || error.is_connect()
+                    || error.status().is_some_and(|s| s.is_server_error())
+            }
             Self::Rpc { message, .. } => {
                 let lower = message.to_ascii_lowercase();
                 if ["500", "502", "503", "504"]
@@ -151,6 +159,10 @@ impl CodexError {
             Self::Io(_) | Self::Timeout(_) | Self::Exited(_) => {
                 "Temporary service error · keeping last data"
             }
+            Self::Http(error) if error.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
+                "Service rate-limited · try again shortly"
+            }
+            Self::Http(_) => "Temporary service error · keeping last data",
             Self::NotFound | Self::Spawn(_) => "Codex could not be started for this account",
             Self::Protocol(message) if message.to_ascii_lowercase().contains("auth.json") => {
                 "Codex sign-in is missing or invalid · check auth.json or log in again"
@@ -240,11 +252,26 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
-pub async fn read_openai_account(codex: &Path, codex_home: &Path) -> Result<UsageSnapshot, CodexError> {
+pub async fn read_openai_account(
+    codex: &Path,
+    codex_home: &Path,
+    cli_semaphore: &Semaphore,
+) -> Result<UsageSnapshot, CodexError> {
     validate_auth_file(codex_home)?;
     let mut last_error = None;
     for attempt in 1..=READ_ATTEMPTS {
-        match read_openai_account_once(codex, codex_home).await {
+        let reading = match crate::codex_http::read_if_supported(codex_home).await {
+            Ok(Some(snapshot)) => return Ok(snapshot),
+            Ok(None) => {
+                let _permit = cli_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| CodexError::Protocol("Codex refresh queue closed".into()))?;
+                read_openai_account_once(codex, codex_home).await
+            }
+            Err(error) => Err(error),
+        };
+        match reading {
             Ok(snapshot) => {
                 if attempt > 1 {
                     eprintln!(
@@ -291,7 +318,15 @@ fn validate_auth_file(codex_home: &Path) -> Result<(), CodexError> {
 pub async fn read_openai_identity(
     codex: &Path,
     codex_home: &Path,
+    cli_semaphore: &Semaphore,
 ) -> Result<Option<String>, CodexError> {
+    if let Ok(Some((email, _))) = local_auth_identity(codex_home) {
+        return Ok(Some(email));
+    }
+    let _permit = cli_semaphore
+        .acquire()
+        .await
+        .map_err(|_| CodexError::Protocol("Codex identity queue closed".into()))?;
     let mut session = AppServerSession::start(codex, codex_home).await?;
     let result = async {
         session.initialize().await?;
@@ -474,7 +509,7 @@ impl AppServerSession {
     }
 }
 
-fn normalize_snapshot(account: Value, limits: Value) -> Result<UsageSnapshot, CodexError> {
+pub(crate) fn normalize_snapshot(account: Value, limits: Value) -> Result<UsageSnapshot, CodexError> {
     let email = account_email(&account);
     let plan_type = account_plan_type(&account);
     let (bucket_name, windows) = normalize_windows(&limits);
@@ -541,7 +576,7 @@ fn normalize_windows(result: &Value) -> (Option<String>, Vec<RateWindow>) {
     (name, windows)
 }
 
-fn normalize_reset_credits(result: &Value) -> (u32, Vec<ResetCredit>) {
+pub(crate) fn normalize_reset_credits(result: &Value) -> (u32, Vec<ResetCredit>) {
     let Some(value) = result.get("rateLimitResetCredits").and_then(Value::as_object) else {
         return (0, Vec::new());
     };
@@ -657,5 +692,30 @@ mod tests {
             Some("Moved.Account@Example.com")
         );
         assert_eq!(account_plan_type(&account).as_deref(), Some("plus"));
+    }
+
+    #[tokio::test]
+    async fn local_identity_read_does_not_wait_on_cli_semaphore() {
+        let home = std::env::temp_dir().join(format!("agents-usage-id-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let claims = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            br#"{"email":"Fast.Path@Example.com","auth_time":1700000000}"#,
+        );
+        let auth = json!({"tokens": {"id_token": format!("e30.{claims}.sig")}});
+        fs::write(home.join("auth.json"), auth.to_string()).unwrap();
+
+        let semaphore = tokio::sync::Semaphore::new(1);
+        let _held = semaphore.acquire().await.unwrap();
+        let unavailable = home.join("missing-codex");
+        let email = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::read_openai_identity(&unavailable, &home, &semaphore),
+        )
+        .await
+        .expect("local identity read should not block on CLI semaphore")
+        .unwrap();
+        assert_eq!(email.as_deref(), Some("fast.path@example.com"));
+        fs::remove_dir_all(home).unwrap();
     }
 }

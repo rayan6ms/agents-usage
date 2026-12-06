@@ -255,6 +255,34 @@ pub fn app_config_dir() -> PathBuf {
     PathBuf::from(".").join(".agents-usage")
 }
 
+pub fn app_cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(value) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(value).join("Agents Usage");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("Agents Usage");
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(value) = std::env::var_os("XDG_CACHE_HOME") {
+            return PathBuf::from(value).join("agents-usage");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".cache").join("agents-usage");
+        }
+    }
+    std::env::temp_dir().join("agents-usage-cache")
+}
+
 pub fn config_path() -> PathBuf { app_config_dir().join("config.toml") }
 pub fn pending_reset_path() -> PathBuf { app_config_dir().join("pending-reset.json") }
 pub fn usage_cache_path() -> PathBuf { app_config_dir().join("usage-cache.json") }

@@ -2,6 +2,7 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod codex;
+mod codex_http;
 mod accounts;
 mod antigravity;
 mod config;
@@ -40,33 +41,30 @@ const OPEN_REFRESH_FRESHNESS: Duration = Duration::from_secs(5);
 // Keep the phone's automatic refresh window aligned with the desktop panel so
 // reopening the companion does not intentionally show older data.
 const MOBILE_REFRESH_FRESHNESS: Duration = Duration::from_secs(5);
-// Codex usage reads launch a short-lived `codex app-server` process. Keep
-// those memory-heavy children serialized, while letting Antigravity CLI checks
-// overlap with Codex and each other within a small bounded concurrency cap.
-const MAX_RPC_CONCURRENCY: usize = 3;
-const MAX_CODEX_RPC_CONCURRENCY: usize = 1;
+// Routine quota reads use pooled HTTPS and run concurrently. Keep memory-heavy
+// CLI fallbacks (Codex App Server, Claude/Grok auth refresh) serialized via
+// `cli`, while letting up to two Antigravity CLI checks overlap with each other
+// and with fast HTTPS reads.
+const MAX_CLI_CONCURRENCY: usize = 1;
 const MAX_ANTIGRAVITY_RPC_CONCURRENCY: usize = 2;
-const INTERACTIVE_REFRESH_CONCURRENCY: usize = 3;
-const INTERACTIVE_DISCOVERY_CONCURRENCY: usize = 2;
+const INTERACTIVE_REFRESH_CONCURRENCY: usize = 8;
+const INTERACTIVE_DISCOVERY_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
 struct RefreshLimiters {
-    overall: Arc<Semaphore>,
-    codex: Arc<Semaphore>,
+    cli: Arc<Semaphore>,
     antigravity: Arc<Semaphore>,
 }
 
 struct RefreshPermits {
     _provider: Option<tokio::sync::OwnedSemaphorePermit>,
     _operation: tokio::sync::OwnedSemaphorePermit,
-    _overall: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl RefreshLimiters {
     fn new() -> Self {
         Self {
-            overall: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
-            codex: Arc::new(Semaphore::new(MAX_CODEX_RPC_CONCURRENCY)),
+            cli: Arc::new(Semaphore::new(MAX_CLI_CONCURRENCY)),
             antigravity: Arc::new(Semaphore::new(MAX_ANTIGRAVITY_RPC_CONCURRENCY)),
         }
     }
@@ -76,19 +74,14 @@ impl RefreshLimiters {
         provider_id: &str,
         operation_semaphore: &Arc<Semaphore>,
     ) -> Option<RefreshPermits> {
-        // Acquire provider-specific permits before shared permits so a burst of
-        // serialized Codex accounts cannot starve concurrent Antigravity checks.
         let provider = match provider_id {
-            providers::OPENAI => Some(self.codex.clone().acquire_owned().await.ok()?),
             antigravity::ID => Some(self.antigravity.clone().acquire_owned().await.ok()?),
             _ => None,
         };
         let operation = operation_semaphore.clone().acquire_owned().await.ok()?;
-        let overall = self.overall.clone().acquire_owned().await.ok()?;
         Some(RefreshPermits {
             _provider: provider,
             _operation: operation,
-            _overall: overall,
         })
     }
 }
@@ -1353,10 +1346,22 @@ fn persist_usage_cache(accounts: &Arc<Mutex<Vec<AccountRecord>>>) {
 fn apply_snapshot(
     provider_id: String,
     home: PathBuf,
+    snapshot: crate::domain::UsageSnapshot,
+    notice: Option<String>,
+    accounts: &Arc<Mutex<Vec<AccountRecord>>>,
+    config: &Arc<Mutex<AppConfig>>,
+) {
+    apply_snapshot_with_cache_write(provider_id, home, snapshot, notice, accounts, config, true);
+}
+
+fn apply_snapshot_with_cache_write(
+    provider_id: String,
+    home: PathBuf,
     mut snapshot: crate::domain::UsageSnapshot,
     notice: Option<String>,
     accounts: &Arc<Mutex<Vec<AccountRecord>>>,
     config: &Arc<Mutex<AppConfig>>,
+    persist_cache: bool,
 ) {
     let id = account_id(&provider_id, &home);
     let color_index = color_index_for_home(&home);
@@ -1394,7 +1399,9 @@ fn apply_snapshot(
             }
         }
     }
-    persist_usage_cache(accounts);
+    if persist_cache {
+        persist_usage_cache(accounts);
+    }
 }
 
 fn apply_refresh_error(
@@ -1477,7 +1484,6 @@ async fn refresh_known_accounts(
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
     limiters: RefreshLimiters,
-    refresh_antigravity: bool,
 ) {
     let targets = accounts
         .lock()
@@ -1486,8 +1492,8 @@ async fn refresh_known_accounts(
                 .iter()
                 .filter(|record| {
                     record.enabled
-                        && (record.provider_id != antigravity::ID
-                            || refresh_antigravity && !antigravity::is_manual_home(&record.home))
+                        && !(record.provider_id == antigravity::ID
+                            && antigravity::is_manual_home(&record.home))
                 })
                 .map(|record| {
                     (
@@ -1515,15 +1521,31 @@ async fn refresh_known_accounts(
             let operation_semaphore = operation_semaphore.clone();
             jobs.spawn(async move {
                 let _permits = limiters.acquire(&candidate.provider_id, &operation_semaphore).await?;
-                let result = providers::read_account_with_plan(&candidate, codex_path.as_deref(), cached_plan).await;
+                let result = providers::read_account_with_plan(
+                    &candidate,
+                    codex_path.as_deref(),
+                    cached_plan,
+                    &limiters.cli,
+                )
+                .await;
                 Some((id, candidate, result))
             });
         }
 
+        let mut updated_cache = false;
         while let Some(result) = jobs.join_next().await {
             match result {
                 Ok(Some((_id, candidate, Ok(reading)))) => {
-                    apply_snapshot(candidate.provider_id, candidate.home, reading.snapshot, reading.notice, &accounts, &config);
+                    apply_snapshot_with_cache_write(
+                        candidate.provider_id,
+                        candidate.home,
+                        reading.snapshot,
+                        reading.notice,
+                        &accounts,
+                        &config,
+                        false,
+                    );
+                    updated_cache = true;
                     schedule_render(ui.clone(), accounts.clone(), config.clone(), last_anchor.clone(), None);
                 }
                 Ok(Some((id, _candidate, Err(error)))) => {
@@ -1536,12 +1558,13 @@ async fn refresh_known_accounts(
                 Err(error) => eprintln!("refresh task failed: {error}"),
             }
         }
+        if updated_cache {
+            persist_usage_cache(&accounts);
+        }
     };
 
     let refresh_manual_antigravity = async {
-        if refresh_antigravity {
-            refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, false).await;
-        }
+        refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, false).await;
     };
 
     tokio::join!(refresh_targets, refresh_manual_antigravity);
@@ -1554,7 +1577,6 @@ async fn discover_new_accounts(
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
     limiters: RefreshLimiters,
-    refresh_antigravity: bool,
 ) {
     let cfg = config.lock().map(|cfg| cfg.clone()).unwrap_or_default();
     let candidates = providers::candidates(&cfg);
@@ -1569,13 +1591,10 @@ async fn discover_new_accounts(
         .unwrap_or_default();
     let unknown = candidates
         .into_iter()
-        .filter(|candidate| refresh_antigravity || candidate.provider_id != antigravity::ID)
         .filter(|candidate| !known.contains(&(candidate.provider_id.clone(), canonical_id(&candidate.home))))
         .collect::<Vec<_>>();
 
-    if refresh_antigravity {
-        refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, true).await;
-    }
+    refresh_antigravity_account(&accounts, &config, &ui, &last_anchor, true).await;
     if unknown.is_empty() {
         return;
     }
@@ -1596,11 +1615,17 @@ async fn discover_new_accounts(
         let operation_semaphore = operation_semaphore.clone();
         jobs.spawn(async move {
             let _permits = limiters.acquire(&candidate.provider_id, &operation_semaphore).await?;
-            let result = providers::read_account(&candidate, codex_path.as_deref()).await;
+            let result = providers::read_account_with_plan(
+                &candidate,
+                codex_path.as_deref(),
+                None,
+                &limiters.cli,
+            )
+            .await;
             let identity_email = match &result {
                 Ok(reading) => reading.snapshot.email.clone(),
                 Err(_) if candidate.provider_id == providers::OPENAI => match codex_path.as_deref() {
-                    Some(codex_path) => codex::read_openai_identity(codex_path, &candidate.home).await.ok().flatten(),
+                    Some(codex_path) => codex::read_openai_identity(codex_path, &candidate.home, &limiters.cli).await.ok().flatten(),
                     None => None,
                 },
                 Err(_) if candidate.provider_id == antigravity::ID => antigravity::local_email(&candidate.home),
@@ -1619,11 +1644,21 @@ async fn discover_new_accounts(
         }
     }
     completed.sort_by_key(|(order, _, _, _)| *order);
+    let mut updated_cache = false;
     for (_, candidate, result, identity_email) in completed {
         match result {
             Ok(reading) => {
                 eprintln!("discovery: found {} account at {}", providers::display_name(&candidate.provider_id), candidate.home.display());
-                apply_snapshot(candidate.provider_id, candidate.home, reading.snapshot, reading.notice, &accounts, &config);
+                apply_snapshot_with_cache_write(
+                    candidate.provider_id,
+                    candidate.home,
+                    reading.snapshot,
+                    reading.notice,
+                    &accounts,
+                    &config,
+                    false,
+                );
+                updated_cache = true;
                 schedule_render(ui.clone(), accounts.clone(), config.clone(), last_anchor.clone(), None);
             }
             Err(error) => {
@@ -1646,7 +1681,16 @@ async fn discover_new_accounts(
                         candidate.home.display()
                     );
                     let id = account_id(&candidate.provider_id, &candidate.home);
-                    apply_snapshot(candidate.provider_id, candidate.home, snapshot, None, &accounts, &config);
+                    apply_snapshot_with_cache_write(
+                        candidate.provider_id,
+                        candidate.home,
+                        snapshot,
+                        None,
+                        &accounts,
+                        &config,
+                        false,
+                    );
+                    updated_cache = true;
                     apply_refresh_error(&id, user_message, &accounts);
                     schedule_render(ui.clone(), accounts.clone(), config.clone(), last_anchor.clone(), None);
                     continue;
@@ -1666,14 +1710,27 @@ async fn discover_new_accounts(
                     reset_credits: Vec::new(),
                 };
                 let id = account_id(&candidate.provider_id, &candidate.home);
-                apply_snapshot(candidate.provider_id, candidate.home, snapshot, None, &accounts, &config);
+                apply_snapshot_with_cache_write(
+                    candidate.provider_id,
+                    candidate.home,
+                    snapshot,
+                    None,
+                    &accounts,
+                    &config,
+                    false,
+                );
+                updated_cache = true;
                 apply_refresh_error(&id, user_message, &accounts);
                 schedule_render(ui.clone(), accounts.clone(), config.clone(), last_anchor.clone(), None);
             }
         }
     }
+    if updated_cache {
+        persist_usage_cache(&accounts);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn perform_reset(
     codex_path: PathBuf,
     account_id: String,
@@ -1682,6 +1739,7 @@ async fn perform_reset(
     config: Arc<Mutex<AppConfig>>,
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
+    cli_semaphore: Arc<Semaphore>,
 ) {
     match config::load_pending_reset() {
         Ok(Some(_)) => {
@@ -1736,7 +1794,7 @@ async fn perform_reset(
     match result {
         Ok(outcome) if matches!(outcome.as_str(), "reset" | "alreadyRedeemed" | "nothingToReset" | "noCredit") => {
             eprintln!("reset: outcome={outcome} account={account_id}");
-            match codex::read_openai_account(&codex_path, &home).await {
+            match codex::read_openai_account(&codex_path, &home, &cli_semaphore).await {
                 Ok(snapshot) => {
                     apply_snapshot(providers::OPENAI.into(), home, snapshot, None, &accounts, &config);
                     if let Ok(mut records) = accounts.lock() {
@@ -1775,6 +1833,7 @@ async fn reconcile_pending_reset(
     config: Arc<Mutex<AppConfig>>,
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
+    cli_semaphore: Arc<Semaphore>,
 ) {
     eprintln!("reset: reconciling pending transaction from previous run");
     match codex::consume_reset(
@@ -1785,7 +1844,7 @@ async fn reconcile_pending_reset(
     )
     .await {
         Ok(outcome) if matches!(outcome.as_str(), "reset" | "alreadyRedeemed" | "nothingToReset" | "noCredit") => {
-            match codex::read_openai_account(&codex_path, &pending.codex_home).await {
+            match codex::read_openai_account(&codex_path, &pending.codex_home, &cli_semaphore).await {
                 Ok(snapshot) => {
                     apply_snapshot(
                         providers::OPENAI.into(),
@@ -1945,7 +2004,6 @@ fn spawn_worker(
                 let discovering = Arc::new(AtomicBool::new(false));
                 let refresh_limiters = RefreshLimiters::new();
                 let last_data_refresh = Arc::new(Mutex::new(None::<Instant>));
-                let mut last_antigravity_refresh = None::<Instant>;
 
                 let mut mobile_server = start_mobile_server(
                     accounts.clone(), config.clone(), refreshing.clone(), tx.clone(), ui.clone(),
@@ -2064,9 +2122,6 @@ fn spawn_worker(
                                 if force { refresh_pending.store(true, Ordering::SeqCst); }
                                 continue;
                             }
-                            let refresh_antigravity = force || last_antigravity_refresh
-                                .is_none_or(|when| when.elapsed() >= Duration::from_secs(5 * 60));
-                            if refresh_antigravity { last_antigravity_refresh = Some(Instant::now()); }
                             let _ = ui.upgrade_in_event_loop(|ui| ui.set_refreshing(true));
                             let accounts2 = accounts.clone();
                             let config2 = config.clone();
@@ -2086,18 +2141,20 @@ fn spawn_worker(
                                 if let (Some(codex_path), Ok(Some(pending))) =
                                     (codex_path2.clone(), config::load_pending_reset())
                                 {
-                                    reconcile_pending_reset(codex_path, pending, accounts2.clone(), config2.clone(), ui2.clone(), anchor2.clone()).await;
+                                    reconcile_pending_reset(
+                                        codex_path, pending, accounts2.clone(), config2.clone(),
+                                        ui2.clone(), anchor2.clone(), refresh_limiters2.cli.clone(),
+                                    ).await;
                                 }
                                 let had_known_accounts = accounts2
                                     .lock()
                                     .map(|records| records.iter().any(|record| record.enabled))
                                     .unwrap_or(false);
 
-                                // Fast lane: refresh already-known enabled accounts first.
+                                // Fast lane: refresh already-known enabled accounts concurrently.
                                 refresh_known_accounts(
                                     codex_path2.clone(), accounts2.clone(), config2.clone(), ui2.clone(), anchor2.clone(),
                                     refresh_limiters2.clone(),
-                                    refresh_antigravity,
                                 ).await;
 
                                 // Once known accounts are current, the visible refresh operation is done.
@@ -2112,7 +2169,6 @@ fn spawn_worker(
                                     discover_new_accounts(
                                         codex_path2, accounts2, config2, ui2.clone(), anchor2,
                                         refresh_limiters2,
-                                        refresh_antigravity,
                                     ).await;
                                     discovering2.store(false, Ordering::SeqCst);
                                 } else {
@@ -2182,6 +2238,7 @@ fn spawn_worker(
                             tokio::spawn(perform_reset(
                                 codex_path, account_id, credit_id,
                                 accounts.clone(), config.clone(), ui.clone(), last_anchor_shared.clone(),
+                                refresh_limiters.cli.clone(),
                             ));
                         }
                         WorkerCommand::HidePanel => {
@@ -3421,7 +3478,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_limiters_overlap_antigravity_and_codex_while_serializing_codex() {
+    async fn refresh_limiters_overlap_antigravity_and_http_while_bounding_cli() {
         use std::sync::Arc;
         use std::time::Duration;
         use tokio::sync::Semaphore;
@@ -3429,17 +3486,12 @@ mod tests {
         let limiters = super::RefreshLimiters::new();
         let operation = Arc::new(Semaphore::new(super::INTERACTIVE_REFRESH_CONCURRENCY));
 
-        let codex_permit = limiters.acquire(providers::OPENAI, &operation).await.unwrap();
+        // Multiple HTTP-backed accounts (including Codex direct HTTP) can run
+        // concurrently alongside two Antigravity CLI profiles.
+        let codex_permit_1 = limiters.acquire(providers::OPENAI, &operation).await.unwrap();
+        let codex_permit_2 = limiters.acquire(providers::OPENAI, &operation).await.unwrap();
         let agy_permit_1 = limiters.acquire(antigravity::ID, &operation).await.unwrap();
         let agy_permit_2 = limiters.acquire(antigravity::ID, &operation).await.unwrap();
-
-        // A second Codex job must block while the first holds the Codex permit.
-        let blocked_codex = tokio::time::timeout(
-            Duration::from_millis(30),
-            limiters.acquire(providers::OPENAI, &operation),
-        )
-        .await;
-        assert!(blocked_codex.is_err());
 
         // A third Antigravity job must block while two hold the Antigravity permits.
         let blocked_agy = tokio::time::timeout(
@@ -3449,12 +3501,23 @@ mod tests {
         .await;
         assert!(blocked_agy.is_err());
 
-        drop(codex_permit);
+        // The CLI fallback semaphore remains serialized independently.
+        let cli_permit = limiters.cli.acquire().await.unwrap();
+        let blocked_cli = tokio::time::timeout(
+            Duration::from_millis(30),
+            limiters.cli.acquire(),
+        )
+        .await;
+        assert!(blocked_cli.is_err());
+
+        drop(cli_permit);
+        drop(codex_permit_1);
+        drop(codex_permit_2);
         drop(agy_permit_1);
         drop(agy_permit_2);
 
-        // Once released, both providers can acquire again immediately.
-        let _codex_again = limiters.acquire(providers::OPENAI, &operation).await.unwrap();
+        // Once released, both permits can be acquired again immediately.
+        let _cli_again = limiters.cli.acquire().await.unwrap();
         let _agy_again = limiters.acquire(antigravity::ID, &operation).await.unwrap();
     }
 }

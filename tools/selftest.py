@@ -7,7 +7,7 @@ root = Path(__file__).resolve().parents[1]
 required = [
     'Cargo.toml', '.cargo/config.toml', 'build.rs', 'README.md', 'LICENSE', 'CHANGELOG.md',
     'CONTRIBUTING.md',
-    'src/main.rs', 'src/accounts.rs', 'src/codex.rs', 'src/config.rs', 'src/discovery.rs', 'src/providers.rs',
+    'src/main.rs', 'src/accounts.rs', 'src/codex.rs', 'src/codex_http.rs', 'src/config.rs', 'src/discovery.rs', 'src/providers.rs',
     'src/domain.rs', 'src/mobile.rs', 'src/ui_model.rs', 'ui/app.slint',
     'mobile/index.html', 'mobile/app.css', 'mobile/app.js',
     'mobile/manifest.webmanifest', 'mobile/sw.js',
@@ -74,9 +74,10 @@ assert 'mobile::serve' in main and '--mobile-pairing-url' in main
 assert 'activate_existing_instance_async(open_on_start)' in main
 assert 'RefreshAtStartup' not in main
 assert 'STARTUP_REFRESH_DELAY' not in main
-assert 'MAX_CODEX_RPC_CONCURRENCY: usize = 1' in main
+assert 'MAX_CLI_CONCURRENCY: usize = 1' in main
 assert 'MAX_ANTIGRAVITY_RPC_CONCURRENCY: usize = 2' in main
-assert 'INTERACTIVE_REFRESH_CONCURRENCY: usize = 3' in main
+assert 'INTERACTIVE_REFRESH_CONCURRENCY: usize = 8' in main
+assert 'fonts-noto-core' in release_workflow and 'fonts-noto-core' in (root / 'packaging/linux/Containerfile.portable').read_text()
 assert '.renderer_name("software".into())' in main
 assert 'EmbedForSoftwareRenderer' in (root / 'build.rs').read_text()
 assert 'load_usage_cache' in main and 'save_usage_cache' in main

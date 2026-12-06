@@ -6,14 +6,16 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 pub const ID: &str = "antigravity";
 pub const IMPORT_COMMAND: &str =
@@ -467,6 +469,7 @@ impl IsolatedCliHome {
         Ok(Self(root))
     }
 
+    #[cfg(test)]
     fn for_profile(profile: &Path) -> io::Result<Self> {
         let token_source = profile.join(PROFILE_DIR).join(TOKEN_FILE);
         if !token_source.is_file() {
@@ -497,6 +500,78 @@ impl Drop for IsolatedCliHome {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Persistent per-profile isolated HOME for `agy usage --json`. Reusing the
+/// warm CLI state avoids re-extracting bundled assets and running migrations
+/// on every refresh, while the copied token file is refreshed before each run
+/// and removed immediately when the guard drops.
+struct WarmProfileCliHome {
+    root: PathBuf,
+    token_copy: PathBuf,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl WarmProfileCliHome {
+    async fn prepare(profile: &Path) -> io::Result<Self> {
+        Self::prepare_in(profile, &config::app_cache_dir()).await
+    }
+
+    async fn prepare_in(profile: &Path, cache_root: &Path) -> io::Result<Self> {
+        let token_source = profile.join(PROFILE_DIR).join(TOKEN_FILE);
+        if !token_source.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Antigravity profile token file not found",
+            ));
+        }
+        let canonical = profile.canonicalize().unwrap_or_else(|_| profile.to_path_buf());
+        let lock = profile_home_lock(&canonical);
+        let guard = lock.lock_owned().await;
+
+        let key = sha256_hex(&canonical.to_string_lossy());
+        let root = cache_root.join("antigravity-homes").join(key);
+        fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        }
+        let cli_dir = root.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&cli_dir)?;
+        let token_copy = cli_dir.join(TOKEN_FILE);
+        fs::copy(&token_source, &token_copy)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&token_copy, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(Self {
+            root,
+            token_copy,
+            _guard: guard,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for WarmProfileCliHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.token_copy);
+    }
+}
+
+fn profile_home_lock(profile: &Path) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .entry(profile.to_path_buf())
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
 }
 
 fn sha256_hex(value: &str) -> String {
@@ -929,7 +1004,7 @@ pub async fn read_t3_account(
     })?;
     let executable = managed_executable(profile).or_else(locate_agy_executable);
     let cli_error = if let Some(executable) = executable {
-        let isolated = IsolatedCliHome::for_profile(profile).map_err(|_| {
+        let isolated = WarmProfileCliHome::prepare(profile).await.map_err(|_| {
             ProviderError::Message("Could not prepare isolated Antigravity CLI environment".into())
         })?;
         let output = run_agy_usage_cli(&executable, Some(isolated.path()), isolated.path()).await;
@@ -1284,6 +1359,37 @@ mod tests {
         assert_eq!(config.accounts.len(), 2);
         assert_eq!(config.accounts[0].home, t3_home);
         assert!(is_manual_home(&config.accounts[1].home));
+    }
+
+    #[tokio::test]
+    async fn warm_profile_cli_home_reuses_state_and_removes_copied_token_on_drop() {
+        let root = std::env::temp_dir().join(format!("agents-usage-warm-ag-{}", uuid::Uuid::new_v4()));
+        let profile = root.join("profile-a");
+        let cache_root = root.join("cache");
+        fs::create_dir_all(profile.join(PROFILE_DIR)).unwrap();
+        let source_token = profile.join(PROFILE_DIR).join(TOKEN_FILE);
+        fs::write(&source_token, br#"{"auth_method":"consumer","id_token_email":"first@example.com"}"#).unwrap();
+
+        let first = WarmProfileCliHome::prepare_in(&profile, &cache_root).await.unwrap();
+        let warm_root = first.path().to_path_buf();
+        let copied_token = warm_root.join(".gemini").join("antigravity-cli").join(TOKEN_FILE);
+        assert!(copied_token.is_file());
+        let marker = warm_root.join(".gemini").join("antigravity-cli").join("warm-marker");
+        fs::write(&marker, b"ok").unwrap();
+        drop(first);
+
+        // Credential copy is cleaned up immediately, while warm CLI state persists.
+        assert!(!copied_token.exists());
+        assert!(marker.is_file());
+
+        let second = WarmProfileCliHome::prepare_in(&profile, &cache_root).await.unwrap();
+        assert_eq!(second.path(), warm_root);
+        assert!(copied_token.is_file());
+        assert!(marker.is_file());
+        drop(second);
+        assert!(!copied_token.exists());
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

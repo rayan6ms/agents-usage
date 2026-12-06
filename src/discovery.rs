@@ -13,7 +13,15 @@ pub fn candidate_codex_homes(config: &AppConfig) -> Vec<PathBuf> {
         raw.extend(std::env::split_paths(&value));
     }
 
-    raw.extend(config.accounts.iter().map(|account| account.home.clone()));
+    // Other providers also use auth.json. Their saved paths are not evidence
+    // of a Codex sign-in and must not trigger App Server discovery probes.
+    raw.extend(
+        config
+            .accounts
+            .iter()
+            .filter(|account| account.provider_id == crate::providers::OPENAI)
+            .map(|account| account.home.clone()),
+    );
     raw.extend(config.additional_codex_homes.iter().cloned());
 
     if let Some(home) = user_home() {
@@ -71,8 +79,41 @@ fn canonicalish(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{dedupe_existing_dirs, is_marked_codex_home};
+    use super::{candidate_codex_homes, dedupe_existing_dirs, is_marked_codex_home};
+    use crate::config::{AccountPreference, AppConfig};
     use std::fs;
+
+    #[test]
+    fn other_providers_saved_auth_paths_do_not_start_codex_probes() {
+        let root = std::env::temp_dir().join(format!(
+            "agents-usage-provider-discovery-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let native = root.join("codex");
+        let other = root.join("opencode");
+        for home in [&native, &other] {
+            fs::create_dir_all(home).unwrap();
+            fs::write(home.join("auth.json"), b"{}").unwrap();
+        }
+        let config = AppConfig {
+            accounts: vec![
+                AccountPreference {
+                    home: native.clone(),
+                    ..AccountPreference::default()
+                },
+                AccountPreference {
+                    provider_id: crate::providers::OPENCODE.into(),
+                    home: other.clone(),
+                    ..AccountPreference::default()
+                },
+            ],
+            ..AppConfig::default()
+        };
+        let candidates = candidate_codex_homes(&config);
+        assert!(candidates.contains(&native));
+        assert!(!candidates.contains(&other));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn auto_discovery_uses_a_codex_marker_not_a_directory_name() {

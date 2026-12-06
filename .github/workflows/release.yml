@@ -88,7 +88,19 @@ jobs:
           cache-directories: .packaging-cache
       - run: |
           sudo apt-get update
-          sudo apt-get install -y appstream desktop-file-utils flatpak libfontconfig1-dev librsvg2-common libxkbcommon-x11-dev podman rpm uidmap
+          sudo apt-get install -y appstream desktop-file-utils flatpak fontconfig fonts-noto-core libfontconfig1-dev librsvg2-common libxkbcommon-x11-dev podman rpm uidmap
+          sudo tee /etc/fonts/local.conf >/dev/null <<'EOF'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <alias>
+              <family>sans-serif</family>
+              <prefer><family>Noto Sans</family></prefer>
+            </alias>
+          </fontconfig>
+          EOF
+          sudo fc-cache -f
+          fc-match sans-serif | grep -q 'Noto Sans'
           sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           sudo flatpak install -y flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
       - run: ./tools/package-linux.sh
