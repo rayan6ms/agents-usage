@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.12 — 2026-12-12
+
+- Show a rolling 5-hour reset timer on full (100%) Antigravity 5-hour windows when Google omits `reset_time` (such as when the weekly limit is exhausted), matching Codex's 5-hour display.
+
 ## 0.5.11 — 2026-12-12
 
 - Keep Antigravity 5-hour quota windows visible when the paired weekly limit is exhausted instead of dropping buckets marked disabled, and preserve valid 5-hour reset timers on unused or freshly started windows as well as across transient provider nulls.

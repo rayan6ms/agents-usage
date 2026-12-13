@@ -133,7 +133,7 @@ impl SavedQuota {
 
         let mut windows = Vec::new();
         for (id, bucket) in raw_buckets {
-            let Some((_, _, order)) = window_kind(id) else {
+            let Some((_, duration, order)) = window_kind(id) else {
                 continue;
             };
             // Antigravity marks 5-hour buckets `disabled: true` when the paired
@@ -175,7 +175,14 @@ impl SavedQuota {
                 })
                 // Reject sentinel Unix epoch timestamps while preserving valid
                 // rolling reset timers (including unused 5-hour windows).
-                .filter(|time| *time > 0);
+                .filter(|time| *time > 0)
+                // Match Codex's rolling 5-hour display when a full (100%)
+                // 5-hour bucket omits reset_time (e.g. when weekly is 0% or
+                // the 5-hour window has not started yet).
+                .or_else(|| {
+                    (matches!(id, "gemini-5h" | "3p-5h") && remaining == 1.0)
+                        .then(|| now.saturating_add(duration as i64 * 60))
+                });
             windows.push((
                 order,
                 QuotaWindow {
@@ -223,7 +230,7 @@ impl SavedQuota {
             let Some(id) = item.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let Some((_, _, order)) = window_kind(id) else {
+            let Some((_, duration, order)) = window_kind(id) else {
                 continue;
             };
             let Some(used_percent) = item
@@ -245,7 +252,11 @@ impl SavedQuota {
                 .and_then(Value::as_str)
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                 .map(|time| time.timestamp())
-                .filter(|time| *time > 0);
+                .filter(|time| *time > 0)
+                .or_else(|| {
+                    (matches!(id, "gemini-5h" | "3p-5h") && remaining == 1.0)
+                        .then(|| checked_at.saturating_add(duration as i64 * 60))
+                });
             windows.push((
                 order,
                 QuotaWindow {
@@ -1212,7 +1223,8 @@ mod tests {
         assert_eq!(usage.email, None);
         assert_eq!(usage.windows.len(), 3);
         assert_eq!(usage.windows[0].used_percent, 100.0);
-        assert_eq!(usage.windows[1].resets_at, None);
+        assert_eq!(usage.windows[0].resets_at, None);
+        assert_eq!(usage.windows[1].resets_at, Some(1_799_000_000 + 300 * 60));
         assert_eq!(usage.windows[2].used_percent, 25.0);
         assert_eq!(usage.windows[2].resets_at, Some(1795402800));
     }
@@ -1322,6 +1334,7 @@ mod tests {
         let labels: Vec<_> = snap.windows.iter().filter_map(|w| w.label.as_deref()).collect();
         assert_eq!(labels, vec!["5-hour", "Weekly"]);
         assert_eq!(snap.windows[0].used_percent, 0.0);
+        assert_eq!(snap.windows[0].resets_at, Some(1_797_122_000 + 300 * 60));
         assert_eq!(snap.windows[1].used_percent, 100.0);
 
         // Full 5-hour timer on an unused T3 cache window must be preserved.
