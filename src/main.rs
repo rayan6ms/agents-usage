@@ -573,7 +573,7 @@ impl ksni::Tray for StatusNotifierTray {
     fn icon_name(&self) -> String { "agents-usage".into() }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         let mut data = bot_icon_rgba([39, 191, 206, 255]);
-        for pixel in data.chunks_exact_mut(4) { pixel.rotate_right(1); }
+        for pixel in data.as_chunks_mut::<4>().0 { pixel.rotate_right(1); }
         vec![ksni::Icon { width: 32, height: 32, data }]
     }
 
