@@ -36,11 +36,11 @@ Quota capabilities are deliberately provider-specific. Agents Usage does not inv
 
 Settings let you rename, recolor, reorder, disable, and expand accounts. You can blur account names and emails, keep reset counters visible without expanding account details, choose preset or custom account colors, and optionally color reset timers from red toward green as the reset approaches. Usage bars can follow each account color, shift from green to red as quota is spent, or share one custom color.
 
-Refreshes update accounts independently, preserve the last valid data when one account fails, and check for newly signed-in providers. The last valid usage is also cached locally so the panel has useful data immediately; a fresh check runs when the panel is opened or Refresh is pressed.
+Refreshes update accounts independently, preserve the last valid data when one account fails, and check for newly signed-in providers. The last valid usage is also cached locally so the panel has useful data immediately; a fresh check runs when the panel is opened or Refresh is pressed. Opening the panel also checks GitHub Releases at most once every 24 hours and shows an inline **Update available** action in the header so standalone installations can verify, install, and restart in place.
 
 ## Phone companion
 
-Agents Usage can serve a phone-sized companion while keeping provider CLIs and account credentials on the desktop. The companion displays the same enabled accounts, provider icons, colors, quota windows, countdowns, and privacy choices. Its only desktop action is Refresh; settings and reset-credit actions are intentionally unavailable.
+Agents Usage can serve a phone-sized companion while keeping provider CLIs and account credentials on the desktop. The companion displays the same enabled accounts, provider icons, colors, quota windows, countdowns, and privacy choices. Refresh is always available; banked reset redemption from the phone is off by default and can be opted into from desktop **Settings → Phone companion → Allow banked resets from phone**.
 
 Download the **Agents Usage Android APK** from [GitHub Releases](https://github.com/rayan6ms/agents-usage/releases/latest). It supports Android 8.0 and newer and needs no account, root access, Termux, or USB connection.
 

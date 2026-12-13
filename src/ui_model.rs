@@ -757,6 +757,7 @@ mod tests {
                     expires_at: None,
                     status: Some("available".into()),
                 }],
+                fetched_at: None,
             }),
             last_error: None,
         };
@@ -800,6 +801,7 @@ mod tests {
                 ],
                 reset_available_count: 0,
                 reset_credits: Vec::new(),
+                fetched_at: None,
             }),
             last_error: None,
         };

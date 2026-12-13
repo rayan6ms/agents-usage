@@ -214,6 +214,7 @@ pub async fn read_account_with_plan(
     candidate: &ProviderCandidate,
     codex_path: Option<&Path>,
     cached_plan: Option<String>,
+    previous_fetched_at: Option<i64>,
     cli_semaphore: &Semaphore,
 ) -> Result<ProviderReading, ProviderError> {
     match candidate.provider_id.as_str() {
@@ -230,7 +231,9 @@ pub async fn read_account_with_plan(
         OPENCODE => read_opencode_go(&candidate.home).await,
         ANTHROPIC => read_claude(&candidate.home, cli_semaphore).await,
         GOOGLE => read_gemini(&candidate.home).await,
-        antigravity::ID => antigravity::read_t3_account(&candidate.home, cached_plan).await,
+        antigravity::ID => {
+            antigravity::read_t3_account(&candidate.home, cached_plan, previous_fetched_at).await
+        }
         CURSOR => read_cursor(&candidate.home).await,
         XAI => read_grok(&candidate.home, cli_semaphore).await,
         _ => Err(ProviderError::Message(
@@ -1603,6 +1606,7 @@ fn snapshot(
         windows,
         reset_available_count: 0,
         reset_credits: Vec::new(),
+        fetched_at: Some(chrono::Utc::now().timestamp()),
     }
 }
 

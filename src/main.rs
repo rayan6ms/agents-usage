@@ -11,6 +11,7 @@ mod domain;
 mod mobile;
 mod providers;
 mod ui_model;
+mod updater;
 #[cfg(test)]
 mod ui_tests;
 
@@ -364,6 +365,9 @@ enum WorkerCommand {
     MobileConfigChanged,
     MobileDeviceListChanged,
     ConsumeReset { account_id: String, credit_id: String },
+    CheckForUpdateIfDue,
+    CheckForUpdateNow,
+    InstallUpdate,
     HidePanel,
     #[cfg(target_os = "linux")]
     CheckPopupFocus,
@@ -387,6 +391,7 @@ fn start_mobile_server(
     accounts: Arc<Mutex<Vec<AccountRecord>>>,
     config: Arc<Mutex<AppConfig>>,
     refreshing: Arc<AtomicBool>,
+    reset_busy: Arc<AtomicBool>,
     tx: UnboundedSender<WorkerCommand>,
     ui: slint::Weak<MainWindow>,
 ) -> Option<MobileServerHandle> {
@@ -409,6 +414,7 @@ fn start_mobile_server(
             accounts,
             config,
             refreshing,
+            reset_busy,
             tx,
             shutdown_rx,
             ready_tx,
@@ -995,6 +1001,7 @@ fn render_ui(
     }
     ui.set_mobile_enabled(cfg.mobile.enabled);
     ui.set_mobile_allow_lan(cfg.mobile.allows_lan());
+    ui.set_mobile_allow_banked_reset(cfg.mobile.allow_banked_reset);
     if !cfg.mobile.enabled {
         ui.set_mobile_status("Disabled".into());
     } else if ui.get_mobile_status() == "Disabled" {
@@ -1024,6 +1031,7 @@ fn render_ui(
         ui.set_mobile_pairing_link("".into());
         ui.set_mobile_qr_cells(ModelRc::default());
     }
+    ui.set_app_version(updater::CURRENT_VERSION.into());
     ui.set_accounts_summary(format!("{} discovered · refresh also checks for new provider accounts", records.len()).into());
     if let Some(text) = empty_text { ui.set_empty_text(text.into()); }
     ui.set_desired_height_px(height);
@@ -1354,6 +1362,42 @@ fn apply_snapshot(
     apply_snapshot_with_cache_write(provider_id, home, snapshot, notice, accounts, config, true);
 }
 
+fn snapshot_is_stale(existing: &UsageSnapshot, incoming: &UsageSnapshot) -> bool {
+    normalized_account_email(existing.email.as_deref())
+        == normalized_account_email(incoming.email.as_deref())
+        && match (existing.fetched_at, incoming.fetched_at) {
+            (Some(prev), Some(next)) => next < prev,
+            _ => false,
+        }
+}
+
+fn preserve_unexpired_reset_timers(
+    existing: &UsageSnapshot,
+    incoming: &mut UsageSnapshot,
+    now: i64,
+) {
+    if normalized_account_email(existing.email.as_deref())
+        != normalized_account_email(incoming.email.as_deref())
+    {
+        return;
+    }
+    for window in &mut incoming.windows {
+        if window.resets_at.is_some() {
+            continue;
+        }
+        let matching = existing.windows.iter().find(|prev| {
+            prev.label == window.label && prev.duration_mins == window.duration_mins
+        });
+        if let Some(prev) = matching
+            && let Some(prev_reset) = prev.resets_at
+            && prev_reset > now
+            && (window.used_percent > 0.0 || prev.used_percent == 0.0)
+        {
+            window.resets_at = Some(prev_reset);
+        }
+    }
+}
+
 fn apply_snapshot_with_cache_write(
     provider_id: String,
     home: PathBuf,
@@ -1365,18 +1409,25 @@ fn apply_snapshot_with_cache_write(
 ) {
     let id = account_id(&provider_id, &home);
     let color_index = color_index_for_home(&home);
+    let now = chrono::Utc::now().timestamp();
     // Keep the lock order identical to refresh_local_accounts and UI callbacks:
     // records first, then preferences. This also lets reconciliation update all
     // homes after a response, so a stale response cannot resurrect an old email.
     if let (Ok(mut records), Ok(mut cfg)) = (accounts.lock(), config.lock()) {
         let previous = cfg.clone();
-        if snapshot.plan_type.is_none()
-            && let Some(existing) = records.iter().find(|record| record.id == id)
+        if let Some(existing) = records.iter().find(|record| record.id == id)
             && let Some(existing_snapshot) = existing.snapshot.as_ref()
-            && normalized_account_email(existing_snapshot.email.as_deref())
-                == normalized_account_email(snapshot.email.as_deref())
         {
-            snapshot.plan_type.clone_from(&existing_snapshot.plan_type);
+            if snapshot_is_stale(existing_snapshot, &snapshot) {
+                return;
+            }
+            if snapshot.plan_type.is_none()
+                && normalized_account_email(existing_snapshot.email.as_deref())
+                    == normalized_account_email(snapshot.email.as_deref())
+            {
+                snapshot.plan_type.clone_from(&existing_snapshot.plan_type);
+            }
+            preserve_unexpired_reset_timers(existing_snapshot, &mut snapshot, now);
         }
         let mut new_record = record_from_snapshot(&provider_id, home, snapshot, notice, &mut cfg, color_index);
         if let Some(index) = records.iter().position(|record| record.id == id) {
@@ -1503,6 +1554,7 @@ async fn refresh_known_accounts(
                             home: record.home.clone(),
                         },
                         record.snapshot.as_ref().and_then(|s| s.plan_type.clone()),
+                        record.snapshot.as_ref().and_then(|s| s.fetched_at),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1515,7 +1567,7 @@ async fn refresh_known_accounts(
             return;
         }
         let mut jobs = JoinSet::new();
-        for (id, candidate, cached_plan) in targets {
+        for (id, candidate, cached_plan, previous_fetched_at) in targets {
             let codex_path = codex_path.clone();
             let limiters = limiters.clone();
             let operation_semaphore = operation_semaphore.clone();
@@ -1525,6 +1577,7 @@ async fn refresh_known_accounts(
                     &candidate,
                     codex_path.as_deref(),
                     cached_plan,
+                    previous_fetched_at,
                     &limiters.cli,
                 )
                 .await;
@@ -1619,6 +1672,7 @@ async fn discover_new_accounts(
                 &candidate,
                 codex_path.as_deref(),
                 None,
+                None,
                 &limiters.cli,
             )
             .await;
@@ -1675,6 +1729,7 @@ async fn discover_new_accounts(
                         windows: Vec::new(),
                         reset_available_count: 0,
                         reset_credits: Vec::new(),
+                        fetched_at: None,
                     });
                     eprintln!(
                         "discovery: matched moved account {email} at {}; updating its path despite the usage error",
@@ -1708,6 +1763,7 @@ async fn discover_new_accounts(
                     windows: Vec::new(),
                     reset_available_count: 0,
                     reset_credits: Vec::new(),
+                    fetched_at: None,
                 };
                 let id = account_id(&candidate.provider_id, &candidate.home);
                 apply_snapshot_with_cache_write(
@@ -1740,16 +1796,21 @@ async fn perform_reset(
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
     cli_semaphore: Arc<Semaphore>,
+    reset_busy: Arc<AtomicBool>,
 ) {
+    let finish = |ui: &slint::Weak<MainWindow>, reset_busy: &Arc<AtomicBool>| {
+        reset_busy.store(false, Ordering::SeqCst);
+        let _ = ui.upgrade_in_event_loop(|ui| ui.set_reset_busy(false));
+    };
     match config::load_pending_reset() {
         Ok(Some(_)) => {
             eprintln!("reset: a previous reset transaction still needs reconciliation; refusing to create a new idempotency key");
-            let _ = ui.upgrade_in_event_loop(|ui| ui.set_reset_busy(false));
+            finish(&ui, &reset_busy);
             return;
         }
         Err(error) => {
             eprintln!("reset: pending transaction journal is unreadable; refusing a potentially duplicate redemption: {error}");
-            let _ = ui.upgrade_in_event_loop(|ui| ui.set_reset_busy(false));
+            finish(&ui, &reset_busy);
             return;
         }
         Ok(None) => {}
@@ -1761,7 +1822,7 @@ async fn perform_reset(
         .and_then(|records| records.iter().find(|record| record.id == account_id).map(|record| record.home.clone()));
     let Some(home) = home else {
         eprintln!("reset: account disappeared before confirmation: {account_id}");
-        let _ = ui.upgrade_in_event_loop(|ui| ui.set_reset_busy(false));
+        finish(&ui, &reset_busy);
         return;
     };
 
@@ -1779,7 +1840,7 @@ async fn perform_reset(
     };
     if let Err(error) = config::save_pending_reset(&pending) {
         eprintln!("reset: refusing to submit because intent journal could not be persisted: {error}");
-        let _ = ui.upgrade_in_event_loop(|ui| ui.set_reset_busy(false));
+        finish(&ui, &reset_busy);
         return;
     }
 
@@ -1823,7 +1884,7 @@ async fn perform_reset(
     }
 
     schedule_render(ui.clone(), accounts, config, last_anchor, None);
-    let _ = ui.upgrade_in_event_loop(|ui| ui.set_reset_busy(false));
+    finish(&ui, &reset_busy);
 }
 
 async fn reconcile_pending_reset(
@@ -1883,6 +1944,7 @@ fn spawn_worker(
     last_anchor_shared: Arc<Mutex<Option<PanelAnchor>>>,
     native_xid_shared: Arc<Mutex<Option<u32>>>,
     panel_visible: Arc<AtomicBool>,
+    restart_after_exit: Arc<Mutex<Option<PathBuf>>>,
     open_on_start: bool,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
@@ -2002,11 +2064,22 @@ fn spawn_worker(
                 let refreshing = Arc::new(AtomicBool::new(false));
                 let refresh_pending = Arc::new(AtomicBool::new(false));
                 let discovering = Arc::new(AtomicBool::new(false));
+                let reset_busy = Arc::new(AtomicBool::new(false));
+                let update_busy = Arc::new(AtomicBool::new(false));
+                let available_update = Arc::new(Mutex::new(updater::cached_available_update()));
+                let last_update_attempt = Arc::new(Mutex::new(None::<Instant>));
+                if let Some(info) = available_update.lock().ok().and_then(|value| value.clone()) {
+                    let version = info.version.clone();
+                    let _ = ui.upgrade_in_event_loop(move |ui| {
+                        ui.set_update_version(version.into());
+                        ui.set_update_state("available".into());
+                    });
+                }
                 let refresh_limiters = RefreshLimiters::new();
                 let last_data_refresh = Arc::new(Mutex::new(None::<Instant>));
 
                 let mut mobile_server = start_mobile_server(
-                    accounts.clone(), config.clone(), refreshing.clone(), tx.clone(), ui.clone(),
+                    accounts.clone(), config.clone(), refreshing.clone(), reset_busy.clone(), tx.clone(), ui.clone(),
                 );
                 #[cfg(target_os = "linux")]
                 let popup_focus_seen = Arc::new(AtomicBool::new(false));
@@ -2029,7 +2102,10 @@ fn spawn_worker(
                                     if let Some(ui) = ui_weak.upgrade() { let _ = ui.hide(); }
                                 });
                             }
-                            if opening { send(&tx, WorkerCommand::RefreshIfStale); }
+                            if opening {
+                                send(&tx, WorkerCommand::RefreshIfStale);
+                                send(&tx, WorkerCommand::CheckForUpdateIfDue);
+                            }
                         }
                         #[cfg(target_os = "linux")]
                         WorkerCommand::OpenAt(anchor) => {
@@ -2040,6 +2116,7 @@ fn spawn_worker(
                                 ui.clone(), Some(anchor), native_xid_shared.clone(), panel_visible.clone(),
                             );
                             send(&tx, WorkerCommand::RefreshIfStale);
+                            send(&tx, WorkerCommand::CheckForUpdateIfDue);
                         }
                         #[cfg(target_os = "linux")]
                         WorkerCommand::OpenSettingsAt(anchor) => {
@@ -2050,6 +2127,7 @@ fn spawn_worker(
                                 ui.clone(), Some(anchor), native_xid_shared.clone(), panel_visible.clone(),
                             );
                             send(&tx, WorkerCommand::RefreshIfStale);
+                            send(&tx, WorkerCommand::CheckForUpdateIfDue);
                         }
                         WorkerCommand::OpenSettings => {
                             panel_visible.store(true, Ordering::SeqCst);
@@ -2069,6 +2147,7 @@ fn spawn_worker(
                                 ui.clone(), anchor, native_xid_shared.clone(), panel_visible.clone(),
                             );
                             send(&tx, WorkerCommand::RefreshIfStale);
+                            send(&tx, WorkerCommand::CheckForUpdateIfDue);
                         }
                         WorkerCommand::ToggleAtPoint { x, y, icon_w, icon_h } => {
                             let opening = !panel_visible.load(Ordering::SeqCst);
@@ -2097,7 +2176,10 @@ fn spawn_worker(
                                     show_dashboard(&ui, anchor, &native_xid);
                                 });
                             });
-                            if opening { send(&tx, WorkerCommand::RefreshIfStale); }
+                            if opening {
+                                send(&tx, WorkerCommand::RefreshIfStale);
+                                send(&tx, WorkerCommand::CheckForUpdateIfDue);
+                            }
                         }
                         refresh_command @ (WorkerCommand::Refresh | WorkerCommand::RefreshIfStale | WorkerCommand::RefreshIfStaleMobile) => {
                             let force = matches!(refresh_command, WorkerCommand::Refresh);
@@ -2221,7 +2303,7 @@ fn spawn_worker(
                                 server.stop().await;
                             }
                             mobile_server = start_mobile_server(
-                                accounts.clone(), config.clone(), refreshing.clone(), tx.clone(), ui.clone(),
+                                accounts.clone(), config.clone(), refreshing.clone(), reset_busy.clone(), tx.clone(), ui.clone(),
                             );
                             schedule_render(
                                 ui.clone(), accounts.clone(), config.clone(), last_anchor_shared.clone(), None,
@@ -2234,12 +2316,154 @@ fn spawn_worker(
                         }
                         WorkerCommand::ConsumeReset { account_id, credit_id } => {
                             let Some(codex_path) = codex_path.clone() else { continue; };
+                            if reset_busy.swap(true, Ordering::SeqCst) {
+                                continue;
+                            }
                             let _ = ui.upgrade_in_event_loop(|ui| ui.set_reset_busy(true));
                             tokio::spawn(perform_reset(
                                 codex_path, account_id, credit_id,
                                 accounts.clone(), config.clone(), ui.clone(), last_anchor_shared.clone(),
                                 refresh_limiters.cli.clone(),
+                                reset_busy.clone(),
                             ));
+                        }
+                        update_cmd @ (WorkerCommand::CheckForUpdateIfDue | WorkerCommand::CheckForUpdateNow) => {
+                            let force = matches!(update_cmd, WorkerCommand::CheckForUpdateNow);
+                            if !force {
+                                let recent_attempt = last_update_attempt
+                                    .lock()
+                                    .ok()
+                                    .and_then(|value| *value)
+                                    .is_some_and(|when| when.elapsed() < Duration::from_secs(3_600));
+                                if recent_attempt {
+                                    continue;
+                                }
+                                let cached = updater::load_cache();
+                                if !updater::should_check_now(
+                                    cached.as_ref(),
+                                    chrono::Utc::now().timestamp(),
+                                ) {
+                                    if let Some(info) = cached.and_then(|entry| entry.available) {
+                                        if let Ok(mut slot) = available_update.lock() {
+                                            *slot = Some(info.clone());
+                                        }
+                                        let version = info.version;
+                                        let _ = ui.upgrade_in_event_loop(move |ui| {
+                                            if ui.get_update_state() != "updating" {
+                                                ui.set_update_version(version.into());
+                                                ui.set_update_state("available".into());
+                                            }
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
+                            if update_busy.swap(true, Ordering::SeqCst) {
+                                continue;
+                            }
+                            if let Ok(mut slot) = last_update_attempt.lock() {
+                                *slot = Some(Instant::now());
+                            }
+                            if force {
+                                let _ = ui.upgrade_in_event_loop(|ui| {
+                                    ui.set_update_state("checking".into());
+                                    ui.set_update_status("Checking for updates…".into());
+                                });
+                            }
+                            let ui2 = ui.clone();
+                            let update_busy2 = update_busy.clone();
+                            let available2 = available_update.clone();
+                            tokio::spawn(async move {
+                                match updater::check_for_update(force).await {
+                                    Ok(Some(info)) => {
+                                        let version = info.version.clone();
+                                        if let Ok(mut slot) = available2.lock() {
+                                            *slot = Some(info);
+                                        }
+                                        let _ = ui2.upgrade_in_event_loop(move |ui| {
+                                            ui.set_update_version(version.clone().into());
+                                            ui.set_update_status(format!("Update available: v{version}").into());
+                                            ui.set_update_state("available".into());
+                                        });
+                                    }
+                                    Ok(None) => {
+                                        if let Ok(mut slot) = available2.lock() {
+                                            *slot = None;
+                                        }
+                                        let _ = ui2.upgrade_in_event_loop(move |ui| {
+                                            ui.set_update_version("".into());
+                                            ui.set_update_state("idle".into());
+                                            if force {
+                                                ui.set_update_status(
+                                                    format!("Up to date (v{})", updater::CURRENT_VERSION).into(),
+                                                );
+                                            } else {
+                                                ui.set_update_status("".into());
+                                            }
+                                        });
+                                    }
+                                    Err(error) => {
+                                        eprintln!("updater: check failed: {error}");
+                                        if force {
+                                            let _ = ui2.upgrade_in_event_loop(move |ui| {
+                                                ui.set_update_state("idle".into());
+                                                ui.set_update_status(error.into());
+                                            });
+                                        }
+                                    }
+                                }
+                                update_busy2.store(false, Ordering::SeqCst);
+                            });
+                        }
+                        WorkerCommand::InstallUpdate => {
+                            let info = available_update
+                                .lock()
+                                .ok()
+                                .and_then(|value| value.clone());
+                            let Some(info) = info else {
+                                send(&tx, WorkerCommand::CheckForUpdateNow);
+                                continue;
+                            };
+                            if update_busy.swap(true, Ordering::SeqCst) {
+                                continue;
+                            }
+                            let version = info.version.clone();
+                            let _ = ui.upgrade_in_event_loop(move |ui| {
+                                ui.set_update_state("updating".into());
+                                ui.set_update_status(format!("Downloading v{version}…").into());
+                            });
+                            let ui2 = ui.clone();
+                            let tx2 = tx.clone();
+                            let update_busy2 = update_busy.clone();
+                            let restart2 = restart_after_exit.clone();
+                            tokio::spawn(async move {
+                                match updater::install_update(&info).await {
+                                    Ok(updater::InstallOutcome::RestartWith(exe)) => {
+                                        if let Ok(mut slot) = restart2.lock() {
+                                            *slot = Some(exe);
+                                        }
+                                        let _ = ui2.upgrade_in_event_loop(|ui| {
+                                            ui.set_update_status("Restarting…".into());
+                                        });
+                                        send(&tx2, WorkerCommand::Quit);
+                                    }
+                                    Ok(updater::InstallOutcome::OpenedReleasePage) => {
+                                        let _ = ui2.upgrade_in_event_loop(|ui| {
+                                            ui.set_update_state("available".into());
+                                            ui.set_update_status("Opened release page for this package".into());
+                                        });
+                                        update_busy2.store(false, Ordering::SeqCst);
+                                    }
+                                    Err(error) => {
+                                        eprintln!("updater: install failed: {error}");
+                                        let _ = ui2.upgrade_in_event_loop(move |ui| {
+                                            ui.set_update_state("error".into());
+                                            ui.set_update_status(error.into());
+                                        });
+                                        update_busy2.store(false, Ordering::SeqCst);
+                                    }
+                                }
+                            });
                         }
                         WorkerCommand::HidePanel => {
                             panel_visible.store(false, Ordering::SeqCst);
@@ -2355,6 +2579,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     if handle_mobile_command(&arguments) { return Ok(()); }
+    updater::cleanup_old_binary();
     let open_on_start = launch_mode(arguments) == LaunchMode::Open;
     #[cfg(target_os = "linux")]
     if activate_existing_instance(open_on_start) {
@@ -2488,6 +2713,14 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = tx.clone();
+        ui.on_check_for_updates_requested(move || send(&tx, WorkerCommand::CheckForUpdateNow));
+    }
+    {
+        let tx = tx.clone();
+        ui.on_install_update_requested(move || send(&tx, WorkerCommand::InstallUpdate));
+    }
+    {
+        let tx = tx.clone();
         ui.on_settings_requested(move || send(&tx, WorkerCommand::OpenSettings));
     }
     {
@@ -2527,6 +2760,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 );
             }
             send(&tx, WorkerCommand::MobileConfigChanged);
+        });
+    }
+    {
+        let config = config.clone();
+        let tx = tx.clone();
+        ui.on_mobile_allow_banked_reset_changed(move |allow| {
+            if let Ok(mut config) = config.lock() {
+                config.mobile.allow_banked_reset = allow;
+            }
+            send(&tx, WorkerCommand::PersistSettings);
         });
     }
     {
@@ -3046,9 +3289,11 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    let restart_after_exit = Arc::new(Mutex::new(None::<PathBuf>));
     let worker = spawn_worker(
         ui.as_weak(), rx, tx.clone(),
-        accounts, config, last_anchor_shared, native_xid_shared, panel_visible, open_on_start,
+        accounts, config, last_anchor_shared, native_xid_shared, panel_visible,
+        restart_after_exit.clone(), open_on_start,
     );
     if open_on_start {
         send(&tx, WorkerCommand::OpenStandalone);
@@ -3058,6 +3303,15 @@ fn main() -> Result<(), slint::PlatformError> {
     send(&tx, WorkerCommand::Quit);
     drop(tx);
     let _ = worker.join();
+    drop(ui);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        drop(_native_tray);
+        drop(_instance_lock);
+    }
+    if let Some(exe) = restart_after_exit.lock().ok().and_then(|mut slot| slot.take()) {
+        updater::restart_into(&exe);
+    }
     eprintln!("Agents Usage shutdown complete");
     result
 }
@@ -3238,6 +3492,7 @@ mod tests {
             windows: Vec::new(),
             reset_available_count: 0,
             reset_credits: Vec::new(),
+            fetched_at: None,
         };
         let mut config = AppConfig {
             accounts: vec![
@@ -3379,6 +3634,7 @@ mod tests {
             windows: Vec::new(),
             reset_available_count: 0,
             reset_credits: Vec::new(),
+            fetched_at: None,
         };
 
         let record = placeholder_record(&preference, 0, Some(snapshot)).unwrap();
@@ -3444,6 +3700,7 @@ mod tests {
                 windows: Vec::new(),
                 reset_available_count: 0,
                 reset_credits: Vec::new(),
+                fetched_at: None,
             },
         }];
 
@@ -3519,5 +3776,62 @@ mod tests {
         // Once released, both permits can be acquired again immediately.
         let _cli_again = limiters.cli.acquire().await.unwrap();
         let _agy_again = limiters.acquire(antigravity::ID, &operation).await.unwrap();
+    }
+
+    #[test]
+    fn stale_snapshots_are_rejected_and_unexpired_reset_timers_are_preserved() {
+        let now = 1_800_000_000_i64;
+        let existing = UsageSnapshot {
+            email: Some("user@example.com".into()),
+            plan_type: Some("Google AI Pro".into()),
+            bucket_name: Some("Antigravity".into()),
+            windows: vec![
+                crate::domain::RateWindow {
+                    label: Some("5-hour".into()),
+                    used_percent: 40.0,
+                    duration_mins: Some(300),
+                    resets_at: Some(now + 3_600),
+                },
+                crate::domain::RateWindow {
+                    label: Some("Weekly".into()),
+                    used_percent: 80.0,
+                    duration_mins: Some(10_080),
+                    resets_at: Some(now - 10),
+                },
+            ],
+            reset_available_count: 0,
+            reset_credits: Vec::new(),
+            fetched_at: Some(now),
+        };
+        let older = UsageSnapshot {
+            fetched_at: Some(now - 60),
+            ..existing.clone()
+        };
+        assert!(super::snapshot_is_stale(&existing, &older));
+
+        let mut fresher = UsageSnapshot {
+            fetched_at: Some(now + 10),
+            windows: vec![
+                crate::domain::RateWindow {
+                    label: Some("5-hour".into()),
+                    used_percent: 42.0,
+                    duration_mins: Some(300),
+                    resets_at: None,
+                },
+                crate::domain::RateWindow {
+                    label: Some("Weekly".into()),
+                    used_percent: 82.0,
+                    duration_mins: Some(10_080),
+                    resets_at: None,
+                },
+            ],
+            ..existing.clone()
+        };
+        assert!(!super::snapshot_is_stale(&existing, &fresher));
+        super::preserve_unexpired_reset_timers(&existing, &mut fresher, now);
+        // Unexpired 5-hour timer is preserved across a transient null; expired
+        // weekly timer is not carried forward.
+        assert_eq!(fresher.windows[0].resets_at, Some(now + 3_600));
+        assert_eq!(fresher.windows[1].resets_at, None);
     }
 }

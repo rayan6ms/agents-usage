@@ -10,9 +10,11 @@ const STATE_CACHE_KEY = "agents-usage:last-state:v1";
 const expandedOverrides = new Map();
 const revealedNames = new Set();
 const revealedEmails = new Set();
+const armedResetCredits = new Map();
 let latestState = null;
 let lastSuccess = 0;
 let locallyRefreshing = false;
+let locallyResetting = false;
 let requestInFlight = false;
 let resumedAt = Date.now();
 let refreshPollTimer = null;
@@ -56,13 +58,15 @@ function scheduleRefreshPoll(delay = 250) {
     refreshPollTimer = null;
     refreshPollAttempt += 1;
     await loadState({quiet: true});
-    if (latestState?.refreshing === true) refreshPollSawBusy = true;
+    if (latestState?.refreshing === true || latestState?.reset_busy === true) refreshPollSawBusy = true;
+    const stillBusy = latestState?.refreshing === true || latestState?.reset_busy === true;
     const continuePolling = refreshPollAttempt < 4 || refreshPollSawBusy;
-    if (continuePolling && (!refreshPollSawBusy || latestState?.refreshing !== false) && refreshPollAttempt < 20) {
+    if (continuePolling && (!refreshPollSawBusy || stillBusy) && refreshPollAttempt < 25) {
       scheduleRefreshPoll(Math.min(250 + refreshPollAttempt * 200, 2000));
       return;
     }
     locallyRefreshing = false;
+    locallyResetting = false;
     stopRefreshPolling();
     render();
   }, delay);
@@ -229,6 +233,20 @@ function expiryText(credit) {
   return `Expires ${dateText} at ${timeText}${dayText}`;
 }
 
+function creditHtml(account, credit, allowReset, resetBusy) {
+  const creditId = credit.id || "__next__";
+  const confirming = allowReset && armedResetCredits.get(account.id) === creditId;
+  let actions = "";
+  if (allowReset) {
+    if (confirming) {
+      actions = `<div class="credit-confirm"><span class="credit-confirm-label">Confirm reset?</span><button class="tiny-action" data-action="cancel-reset" type="button"${resetBusy ? " disabled" : ""}>Cancel</button><button class="tiny-action primary" data-action="confirm-reset" data-credit-id="${escapeHtml(creditId)}" type="button"${resetBusy ? " disabled" : ""}>Use reset</button></div>`;
+    } else {
+      actions = `<button class="tiny-action" data-action="arm-reset" data-credit-id="${escapeHtml(creditId)}" type="button"${resetBusy ? " disabled" : ""}>Use</button>`;
+    }
+  }
+  return `<div class="credit${confirming ? " confirming" : ""}"><div class="credit-info"><div class="credit-title">${escapeHtml(credit.title)}</div><div class="credit-expiry">${escapeHtml(expiryText(credit))}</div></div>${actions}</div>`;
+}
+
 function accountHtml(account, accountCount) {
   const windows = sortedWindows(account);
   const shortWindow = windows.length >= 2 ? windows[0] : null;
@@ -236,6 +254,8 @@ function accountHtml(account, accountCount) {
   const isExpanded = expandedOverrides.has(account.key) ? expandedOverrides.get(account.key) : account.expanded;
   const alwaysShowResetCounter = latestState.always_show_reset_counter === true;
   const showBankedResets = latestState.show_banked_resets !== false;
+  const allowBankedReset = latestState.allow_banked_reset === true && account.provider_id === "openai";
+  const resetBusy = latestState.reset_busy === true || locallyResetting;
   const resetCountValue = Math.max(account.reset_available_count || 0, account.reset_credits.length);
   const pinShort = isExpanded && !!shortWindow;
   const detailWindows = windows.slice(0, -1).filter((_, index) => !(pinShort && index === 0));
@@ -249,7 +269,7 @@ function accountHtml(account, accountCount) {
   const pinned = pinShort ? limitHtml(account, shortWindow, isExpanded || alwaysShowResetCounter, accountCount) : "";
   const detailLimits = isExpanded ? detailWindows.map(window => limitHtml(account, window, true, accountCount)).join("") : "";
   const resetCount = isExpanded && showBankedResets && resetCountValue ? `<div class="detail-line"><span>Reset credits</span><span>${resetCountValue} available</span></div>` : "";
-  const credits = isExpanded && showBankedResets ? account.reset_credits.map(credit => `<div class="credit"><div class="credit-title">${escapeHtml(credit.title)}</div><div class="credit-expiry">${escapeHtml(expiryText(credit))}</div></div>`).join("") : "";
+  const credits = isExpanded && showBankedResets ? account.reset_credits.map(credit => creditHtml(account, credit, allowBankedReset, resetBusy)).join("") : "";
   const error = longWindow && account.error ? `<div class="error">${escapeHtml(account.error)}</div>` : "";
   const showAccent = latestState.accounts.some(other => other.key !== account.key && other.provider_id === account.provider_id);
   return `<article class="account" data-key="${account.key}" style="--account-color:${colorValue(account.color)}">
@@ -290,6 +310,8 @@ async function loadState({quiet = false} = {}) {
     lastSuccess = Date.now();
     cacheState(latestState);
     if (!latestState.refreshing && !refreshPollActive) locallyRefreshing = false;
+    if (!latestState.reset_busy && !refreshPollActive) locallyResetting = false;
+    if (!latestState.allow_banked_reset) armedResetCredits.clear();
     noticeNode.hidden = true;
     statusNode.className = "live-status online";
     statusNode.setAttribute("aria-label", "Connected to desktop");
@@ -343,6 +365,36 @@ async function refreshUsageIfStale() {
   }
 }
 
+async function consumeResetCredit(accountId, creditId) {
+  if (!accountId || locallyResetting || latestState?.reset_busy) return;
+  stopRefreshPolling();
+  locallyResetting = true;
+  armedResetCredits.delete(accountId);
+  refreshPollAttempt = 0;
+  render();
+  try {
+    const response = await fetch(endpoint("api/reset-credit"), {
+      method: "POST",
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({account_id: accountId, credit_id: creditId || ""}),
+    });
+    if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) clearCachedState();
+      throw new Error(await httpError(response, "Could not use banked reset."));
+    }
+    if (!response.ok) throw new Error(await httpError(response, "Could not use banked reset."));
+    scheduleRefreshPoll();
+  } catch (error) {
+    stopRefreshPolling();
+    locallyResetting = false;
+    noticeNode.textContent = error.message;
+    noticeNode.hidden = false;
+    render();
+  }
+}
+
 accountsNode.addEventListener("click", event => {
   const button = event.target.closest("button[data-action]");
   const accountNode = event.target.closest(".account");
@@ -350,9 +402,20 @@ accountsNode.addEventListener("click", event => {
   const key = Number(accountNode.dataset.key);
   const account = latestState.accounts.find(item => item.key === key);
   if (!account) return;
-  if (button.dataset.action === "details") expandedOverrides.set(key, !(expandedOverrides.has(key) ? expandedOverrides.get(key) : account.expanded));
-  if (button.dataset.action === "name" && latestState.blur_names) revealedNames.has(key) ? revealedNames.delete(key) : revealedNames.add(key);
-  if (button.dataset.action === "email" && latestState.blur_emails) revealedEmails.has(key) ? revealedEmails.delete(key) : revealedEmails.add(key);
+  const action = button.dataset.action;
+  if (action === "details") {
+    const nextExpanded = !(expandedOverrides.has(key) ? expandedOverrides.get(key) : account.expanded);
+    expandedOverrides.set(key, nextExpanded);
+    if (!nextExpanded) armedResetCredits.delete(account.id);
+  }
+  if (action === "name" && latestState.blur_names) revealedNames.has(key) ? revealedNames.delete(key) : revealedNames.add(key);
+  if (action === "email" && latestState.blur_emails) revealedEmails.has(key) ? revealedEmails.delete(key) : revealedEmails.add(key);
+  if (action === "arm-reset") armedResetCredits.set(account.id, button.dataset.creditId || "__next__");
+  if (action === "cancel-reset") armedResetCredits.delete(account.id);
+  if (action === "confirm-reset") {
+    consumeResetCredit(account.id, button.dataset.creditId || "__next__");
+    return;
+  }
   render();
 });
 

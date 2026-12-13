@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub fn identity_snapshot(email: String) -> UsageSnapshot {
     UsageSnapshot {
         email: Some(email), plan_type: None, bucket_name: None, windows: Vec::new(),
-        reset_available_count: 0, reset_credits: Vec::new(),
+        reset_available_count: 0, reset_credits: Vec::new(), fetched_at: None,
     }
 }
 

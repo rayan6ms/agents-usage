@@ -1454,6 +1454,7 @@ component AntigravityQuotaSettings inherits VerticalLayout {
 component MobileCompanionSettings inherits Rectangle {
     in-out property <bool> enabled;
     in-out property <bool> allow-lan;
+    in-out property <bool> allow-banked-reset;
     in property <string> status;
     in property <string> lan-url;
     in property <string> tailscale-url;
@@ -1462,12 +1463,13 @@ component MobileCompanionSettings inherits Rectangle {
     in property <[QrCell]> qr-cells;
     callback enabled-changed(bool);
     callback allow-lan-changed(bool);
+    callback allow-banked-reset-changed(bool);
     callback create-pairing();
     callback copy-pairing();
     callback configure-tailscale();
     callback revoke-device(string);
     height: root.enabled
-        ? (root.pairing-link == "" ? 199px : 379px) + root.devices.length * 38px
+        ? (root.pairing-link == "" ? 248px : 428px) + root.devices.length * 38px
         : 58px;
     background: transparent;
 
@@ -1496,6 +1498,12 @@ component MobileCompanionSettings inherits Rectangle {
             subtitle: "Use the same Wi-Fi; leave off for Tailscale-only access";
             checked: root.allow-lan;
             changed(value) => { root.allow-lan-changed(value); }
+        }
+        if root.enabled: SettingRow {
+            title: "Allow banked resets from phone";
+            subtitle: "Let paired phones redeem available reset credits";
+            checked: root.allow-banked-reset;
+            changed(value) => { root.allow-banked-reset-changed(value); }
         }
         if root.enabled: Text {
             height: 16px;
@@ -1609,6 +1617,10 @@ export component MainWindow inherits Window {
     in-out property <bool> motion-enabled: true;
     in-out property <bool> refreshing: false;
     in-out property <bool> reset-busy: false;
+    in property <string> app-version: "";
+    in-out property <string> update-state: "idle";
+    in-out property <string> update-version: "";
+    in-out property <string> update-status: "";
     in-out property <float> desired-height-px: 180;
     in-out property <float> dashboard-height-px: 180;
     in-out property <float> settings-height-px: 180;
@@ -1617,6 +1629,7 @@ export component MainWindow inherits Window {
     in property <int> enabled-account-count: 0;
     in-out property <bool> mobile-enabled: false;
     in-out property <bool> mobile-allow-lan: false;
+    in-out property <bool> mobile-allow-banked-reset: false;
     in-out property <string> mobile-status: "Disabled";
     in-out property <string> mobile-lan-url: "";
     in-out property <string> mobile-tailscale-url: "";
@@ -1630,6 +1643,8 @@ export component MainWindow inherits Window {
 
     callback antigravity-copy-command();
     callback antigravity-clear-snapshot();
+    callback check-for-updates-requested();
+    callback install-update-requested();
     callback refresh-requested();
     callback settings-requested();
     callback back-to-dashboard();
@@ -1657,6 +1672,7 @@ export component MainWindow inherits Window {
     callback account-move-requested(string, int);
     callback mobile-enabled-changed(bool);
     callback mobile-allow-lan-changed(bool);
+    callback mobile-allow-banked-reset-changed(bool);
     callback mobile-create-pairing();
     callback mobile-copy-pairing();
     callback mobile-configure-tailscale();
@@ -1706,7 +1722,9 @@ export component MainWindow inherits Window {
                 Text {
                     x: 38px;
                     y: 1px;
-                    width: parent.width - 112px;
+                    width: (root.update-state == "available" || root.update-state == "updating" || root.update-state == "error")
+                        ? 86px
+                        : parent.width - 112px;
                     height: 40px;
                     text: "Agents usage";
                     color: Palette.foreground;
@@ -1714,6 +1732,71 @@ export component MainWindow inherits Window {
                     font-weight: 600;
                     vertical-alignment: center;
                     overflow: elide;
+                }
+                if root.update-state == "available" || root.update-state == "updating" || root.update-state == "error": Rectangle {
+                    x: 126px;
+                    y: 0px;
+                    width: max(0px, parent.width - 196px);
+                    height: 40px;
+                    background: transparent;
+
+                    if root.update-state == "available": HorizontalLayout {
+                        x: max(0px, (parent.width - self.preferred-width) / 2);
+                        y: 9px;
+                        width: min(parent.width, self.preferred-width);
+                        height: 22px;
+                        spacing: 5px;
+                        Text {
+                            text: "Update available";
+                            color: Palette.foreground;
+                            font-size: 9.5px;
+                            font-weight: 500;
+                            opacity: 0.88;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        TinyAction {
+                            width: 46px;
+                            height: 22px;
+                            text: "Update";
+                            emphasized: true;
+                            clicked => { root.install-update-requested(); }
+                        }
+                    }
+
+                    if root.update-state == "updating": Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Updating…";
+                        color: Palette.foreground;
+                        font-size: 9.5px;
+                        font-weight: 500;
+                        opacity: 0.82;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    if root.update-state == "error": HorizontalLayout {
+                        x: max(0px, (parent.width - self.preferred-width) / 2);
+                        y: 9px;
+                        width: min(parent.width, self.preferred-width);
+                        height: 22px;
+                        spacing: 5px;
+                        Text {
+                            text: "Update failed";
+                            color: #fca5a5;
+                            font-size: 9.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        TinyAction {
+                            width: 40px;
+                            height: 22px;
+                            text: "Retry";
+                            clicked => { root.install-update-requested(); }
+                        }
+                    }
                 }
                 HeaderIconButton {
                     x: parent.width - 68px;
@@ -1896,6 +1979,7 @@ export component MainWindow inherits Window {
                         MobileCompanionSettings {
                             enabled: root.mobile-enabled;
                             allow-lan: root.mobile-allow-lan;
+                            allow-banked-reset: root.mobile-allow-banked-reset;
                             status: root.mobile-status;
                             lan-url: root.mobile-lan-url;
                             tailscale-url: root.mobile-tailscale-url;
@@ -1904,6 +1988,7 @@ export component MainWindow inherits Window {
                             qr-cells: root.mobile-qr-cells;
                             enabled-changed(value) => { root.mobile-enabled-changed(value); }
                             allow-lan-changed(value) => { root.mobile-allow-lan-changed(value); }
+                            allow-banked-reset-changed(value) => { root.mobile-allow-banked-reset-changed(value); }
                             create-pairing => { root.mobile-create-pairing(); }
                             copy-pairing => { root.mobile-copy-pairing(); }
                             configure-tailscale => { root.mobile-configure-tailscale(); }
@@ -1944,6 +2029,42 @@ export component MainWindow inherits Window {
                             font-size: 9.5px;
                             opacity: 0.62;
                             vertical-alignment: center;
+                        }
+
+                        Rectangle { height: 1px; background: Palette.border; opacity: 0.55; }
+                        HorizontalLayout {
+                            height: 36px;
+                            spacing: 8px;
+                            padding-top: 6px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.update-status != ""
+                                    ? root.update-status
+                                    : (root.update-state == "available" && root.update-version != ""
+                                        ? "Update available: v" + root.update-version
+                                        : "Agents Usage v" + root.app-version);
+                                color: Palette.foreground;
+                                font-size: 9.5px;
+                                opacity: 0.72;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            TinyAction {
+                                width: root.update-state == "available" ? 56px : 92px;
+                                height: 22px;
+                                text: root.update-state == "available"
+                                    ? "Update"
+                                    : (root.update-state == "updating" ? "Updating…" : "Check updates");
+                                emphasized: root.update-state == "available";
+                                active: root.update-state != "updating" && root.update-state != "checking";
+                                clicked => {
+                                    if (root.update-state == "available" || root.update-state == "error") {
+                                        root.install-update-requested();
+                                    } else {
+                                        root.check-for-updates-requested();
+                                    }
+                                }
+                            }
                         }
                 }
             }

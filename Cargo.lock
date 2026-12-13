@@ -169,13 +169,14 @@ dependencies = [
 
 [[package]]
 name = "agents-usage"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "aes-gcm",
  "axum",
  "base64",
  "chrono",
  "copypasta",
+ "flate2",
  "http-body-util",
  "ksni",
  "notify",
@@ -189,6 +190,7 @@ dependencies = [
  "sha2",
  "slint",
  "slint-build",
+ "tar",
  "thiserror 2.0.20",
  "tokio",
  "toml 1.1.4+spec-1.1.0",

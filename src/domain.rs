@@ -28,6 +28,8 @@ pub struct UsageSnapshot {
     pub windows: Vec<RateWindow>,
     pub reset_available_count: u32,
     pub reset_credits: Vec<ResetCredit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<i64>,
 }
 
 #[derive(Clone, Debug)]

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.11 — 2026-12-12
+
+- Keep Antigravity 5-hour quota windows visible when the paired weekly limit is exhausted instead of dropping buckets marked disabled, and preserve valid 5-hour reset timers on unused or freshly started windows as well as across transient provider nulls.
+- Prevent stale T3 Code caches or older snapshots from overwriting fresher quota readings during refreshes, and retry transient Antigravity CLI failures once before falling back.
+- Add an opt-in **Allow banked resets from phone** toggle in desktop Settings (`Phone companion`) with inline confirmation and reset-credit redemption in the phone companion.
+- Add daily in-app update checks (at most once every 24 hours when opening the panel) with a centered **Update available** banner and **Update** button in the dashboard header that downloads, SHA-256 verifies, installs, and restarts Agents Usage automatically.
+
 ## 0.5.10 — 2026-12-05
 
 - Embed Noto Sans consistently in Linux CI and portable release builds instead of falling back to DejaVu Sans.

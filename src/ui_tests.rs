@@ -63,7 +63,7 @@ fn settings_grows_from_one_account_and_back_restores_dashboard() {
                     resets_at: Some(now + 4 * 60 * 60 + 25 * 60),
                 },
             ],
-            reset_available_count: 0, reset_credits: Vec::new(),
+            reset_available_count: 0, reset_credits: Vec::new(), fetched_at: None,
         }),
     }]));
     let config = Arc::new(Mutex::new(AppConfig::default()));
@@ -185,4 +185,11 @@ fn settings_grows_from_one_account_and_back_restores_dashboard() {
         assert_eq!(icons.get_antigravity().size(), slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(expected_px, expected_px).size());
         assert_eq!(icons.get_google().size(), slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(expected_px, expected_px).size());
     }
+
+    ui.set_update_version("0.5.11".into());
+    ui.set_update_state("available".into());
+    snapshot_at_width(&ui, &window, "dashboard-update-available", 2.0, 360.0);
+    ui.set_update_state("updating".into());
+    snapshot_at_width(&ui, &window, "dashboard-updating", 2.0, 360.0);
+    ui.set_update_state("idle".into());
 }

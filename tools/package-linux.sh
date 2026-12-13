@@ -54,6 +54,17 @@ if [[ "${MAX_GLIBC#GLIBC_}" != "$(printf '%s\n' "${MAX_GLIBC#GLIBC_}" 2.36 | sor
 fi
 echo "Portable binary baseline: $MAX_GLIBC"
 
+# Keep the standalone Linux tarball portable across glibc 2.36+ distros too so
+# in-app self-updates work consistently everywhere.
+TARBALL_BUNDLE="$DIST/agents-usage-$VERSION-linux-$HOST_ARCH"
+if [[ -d "$TARBALL_BUNDLE/bin" ]]; then
+  install -m 0755 "$PORTABLE_BINARY" "$TARBALL_BUNDLE/bin/agents-usage"
+  (
+    cd "$DIST"
+    tar -czf "agents-usage-$VERSION-linux-$HOST_ARCH.tar.gz" "$(basename "$TARBALL_BUNDLE")"
+  )
+fi
+
 NATIVE="$WORK/native-root"
 install -d \
   "$NATIVE/usr/bin" \

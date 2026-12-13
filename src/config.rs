@@ -77,6 +77,8 @@ pub struct MobileConfig {
     #[serde(default)]
     pub allow_lan: Option<bool>,
     #[serde(default)]
+    pub allow_banked_reset: bool,
+    #[serde(default)]
     pub access_token: Option<String>,
     #[serde(default)]
     pub pairing: Option<MobilePairing>,
@@ -91,6 +93,7 @@ impl Default for MobileConfig {
             bind: default_mobile_bind(),
             port: default_mobile_port(),
             allow_lan: None,
+            allow_banked_reset: false,
             access_token: None,
             pairing: None,
             devices: Vec::new(),
@@ -551,6 +554,7 @@ expanded = true
         let mobile = MobileConfig::default();
         assert_eq!(mobile.bind, "127.0.0.1");
         assert!(!mobile.allows_lan());
+        assert!(!mobile.allow_banked_reset);
     }
 
     #[test]
@@ -599,6 +603,7 @@ port = 3765
                 windows: Vec::new(),
                 reset_available_count: 0,
                 reset_credits: Vec::new(),
+                fetched_at: None,
             },
         }];
         let encoded = serde_json::to_string(&cache).unwrap();

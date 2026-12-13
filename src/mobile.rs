@@ -50,6 +50,7 @@ struct MobileServerState {
     accounts: Arc<Mutex<Vec<AccountRecord>>>,
     config: Arc<Mutex<AppConfig>>,
     refreshing: Arc<AtomicBool>,
+    reset_busy: Arc<AtomicBool>,
     tx: UnboundedSender<WorkerCommand>,
     persist_config: bool,
     last_forced_refresh: Arc<Mutex<Option<Instant>>>,
@@ -67,6 +68,7 @@ struct PairQuery {
 struct MobileSnapshot {
     server_time: i64,
     refreshing: bool,
+    reset_busy: bool,
     blur_names: bool,
     blur_emails: bool,
     color_reset_timers: bool,
@@ -76,6 +78,7 @@ struct MobileSnapshot {
     usage_bar_custom_color: String,
     always_show_reset_counter: bool,
     show_banked_resets: bool,
+    allow_banked_reset: bool,
     show_plan_badges: bool,
     accounts: Vec<MobileAccount>,
 }
@@ -83,6 +86,7 @@ struct MobileSnapshot {
 #[derive(Serialize)]
 struct MobileAccount {
     key: usize,
+    id: String,
     provider_id: String,
     display_name: String,
     masked_display_name: String,
@@ -101,16 +105,26 @@ struct MobileAccount {
 
 #[derive(Serialize)]
 struct MobileResetCredit {
+    id: String,
     title: String,
     description: String,
     expires_at: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct ResetCreditRequest {
+    account_id: String,
+    #[serde(default)]
+    credit_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     mobile_config: MobileConfig,
     accounts: Arc<Mutex<Vec<AccountRecord>>>,
     config: Arc<Mutex<AppConfig>>,
     refreshing: Arc<AtomicBool>,
+    reset_busy: Arc<AtomicBool>,
     tx: UnboundedSender<WorkerCommand>,
     shutdown: oneshot::Receiver<()>,
     ready: oneshot::Sender<Result<String, String>>,
@@ -119,6 +133,7 @@ pub async fn serve(
         accounts,
         config,
         refreshing,
+        reset_busy,
         tx,
         persist_config: true,
         last_forced_refresh: Arc::new(Mutex::new(None)),
@@ -166,6 +181,7 @@ fn router(state: MobileServerState) -> Router {
         .route("/api/state", get(api_state))
         .route("/api/refresh", post(api_refresh))
         .route("/api/refresh-if-stale", post(api_refresh_if_stale))
+        .route("/api/reset-credit", post(api_reset_credit))
         .with_state(state);
     // The second mount also permits a direct reverse proxy that preserves its
     // path prefix. Tailscale Serve normally strips the prefix before proxying.
@@ -402,6 +418,7 @@ async fn api_state(State(state): State<MobileServerState>, headers: HeaderMap) -
     let snapshot = MobileSnapshot {
         server_time: chrono::Utc::now().timestamp(),
         refreshing: state.refreshing.load(Ordering::SeqCst),
+        reset_busy: state.reset_busy.load(Ordering::SeqCst),
         blur_names: config.blur_names,
         blur_emails: config.blur_emails,
         color_reset_timers: config.color_reset_timers,
@@ -411,6 +428,7 @@ async fn api_state(State(state): State<MobileServerState>, headers: HeaderMap) -
         usage_bar_custom_color: config.usage_bar_custom_color,
         always_show_reset_counter: config.always_show_reset_counter,
         show_banked_resets: config.show_banked_resets,
+        allow_banked_reset: config.mobile.allow_banked_reset,
         show_plan_badges: config.show_plan_badges,
         accounts,
     };
@@ -482,6 +500,112 @@ async fn api_refresh_if_stale(State(state): State<MobileServerState>, headers: H
     response
 }
 
+async fn api_reset_credit(
+    State(state): State<MobileServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<ResetCreditRequest>,
+) -> Response {
+    if !authorized(&headers, &state.config, &state.tx, state.persist_config) {
+        return unauthorized();
+    }
+    let allowed = state
+        .config
+        .lock()
+        .map(|cfg| cfg.mobile.allow_banked_reset && cfg.show_banked_resets)
+        .unwrap_or(false);
+    if !allowed {
+        let mut response = (
+            StatusCode::FORBIDDEN,
+            "Using banked resets from the phone is disabled in desktop settings.",
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        insert_security_headers(response.headers_mut());
+        return response;
+    }
+    if state.reset_busy.load(Ordering::SeqCst) {
+        let mut response = (
+            StatusCode::CONFLICT,
+            "A rate-limit reset is already in progress.",
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        insert_security_headers(response.headers_mut());
+        return response;
+    }
+
+    let credit_id = payload.credit_id.trim().to_string();
+    let valid = state
+        .accounts
+        .lock()
+        .ok()
+        .and_then(|records| {
+            let record = records
+                .iter()
+                .find(|record| record.enabled && record.id == payload.account_id)?;
+            if record.provider_id != crate::providers::OPENAI {
+                return None;
+            }
+            let snapshot = record.snapshot.as_ref()?;
+            let available: Vec<_> = snapshot
+                .reset_credits
+                .iter()
+                .filter(|credit| {
+                    credit
+                        .status
+                        .as_deref()
+                        .map(|status| status == "available")
+                        .unwrap_or(true)
+                })
+                .collect();
+            let total = snapshot.reset_available_count.max(available.len() as u32);
+            if total == 0 {
+                return None;
+            }
+            if credit_id.is_empty() || credit_id == "__next__" {
+                return Some(());
+            }
+            available
+                .iter()
+                .any(|credit| credit.id.as_deref() == Some(credit_id.as_str()))
+                .then_some(())
+        })
+        .is_some();
+    if !valid {
+        let mut response = (
+            StatusCode::BAD_REQUEST,
+            "No matching banked reset credit is available for this account.",
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        insert_security_headers(response.headers_mut());
+        return response;
+    }
+
+    if state
+        .tx
+        .send(WorkerCommand::ConsumeReset {
+            account_id: payload.account_id,
+            credit_id,
+        })
+        .is_err()
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "desktop worker unavailable").into_response();
+    }
+    let mut response = StatusCode::ACCEPTED.into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    insert_security_headers(response.headers_mut());
+    response
+}
+
 fn forwarded_over_https(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
@@ -503,6 +627,7 @@ fn mobile_account(
             windows: Vec::new(),
             reset_available_count: 0,
             reset_credits: Vec::new(),
+            fetched_at: None,
         });
     if !show_antigravity_third_party_limits && account.provider_id == crate::antigravity::ID {
         snapshot
@@ -511,7 +636,7 @@ fn mobile_account(
     }
     let email = snapshot.email.clone().unwrap_or_default();
     let plan_name = crate::ui_model::plan_display_name(snapshot.plan_type.as_deref());
-    let reset_credits = snapshot
+    let mut reset_credits: Vec<MobileResetCredit> = snapshot
         .reset_credits
         .iter()
         .filter(|credit| {
@@ -522,6 +647,7 @@ fn mobile_account(
                 .unwrap_or(true)
         })
         .map(|credit| MobileResetCredit {
+            id: credit.id.clone().unwrap_or_default(),
             title: credit
                 .title
                 .clone()
@@ -530,8 +656,20 @@ fn mobile_account(
             expires_at: credit.expires_at,
         })
         .collect();
+    let reset_available_count = snapshot
+        .reset_available_count
+        .max(reset_credits.len() as u32);
+    if reset_available_count > reset_credits.len() as u32 {
+        reset_credits.push(MobileResetCredit {
+            id: "__next__".into(),
+            title: "Rate-limit reset".into(),
+            description: "Next available reset".into(),
+            expires_at: None,
+        });
+    }
     MobileAccount {
         key,
+        id: account.id,
         provider_id: account.provider_id,
         masked_display_name: crate::ui_model::mask_account_name(&account.display_name),
         display_name: account.display_name,
@@ -543,7 +681,7 @@ fn mobile_account(
         expanded: account.expanded,
         error: account.last_error,
         windows: snapshot.windows,
-        reset_available_count: snapshot.reset_available_count,
+        reset_available_count,
         reset_credits,
     }
 }
@@ -833,6 +971,7 @@ mod tests {
                     windows: Vec::new(),
                     reset_available_count: 0,
                     reset_credits: Vec::new(),
+                    fetched_at: None,
                 }),
                 last_error: None,
             },
@@ -869,6 +1008,7 @@ mod tests {
                 ],
                 reset_available_count: 0,
                 reset_credits: Vec::new(),
+                fetched_at: None,
             }),
             last_error: None,
         };
@@ -993,10 +1133,41 @@ mod tests {
         let pairing_token = create_pairing(&mut config, 1);
         let config = Arc::new(Mutex::new(config));
         let (tx, mut rx) = unbounded_channel::<WorkerCommand>();
+        let accounts = Arc::new(Mutex::new(vec![AccountRecord {
+            id: "openai:test".into(),
+            home: PathBuf::new(),
+            provider_id: "openai".into(),
+            display_name: "Codex".into(),
+            color_name: "cyan".into(),
+            enabled: true,
+            pin_short: false,
+            expanded: true,
+            name_revealed: false,
+            email_revealed: false,
+            confirm_credit_id: String::new(),
+            snapshot: Some(UsageSnapshot {
+                email: Some("test@example.com".into()),
+                plan_type: Some("plus".into()),
+                bucket_name: None,
+                windows: Vec::new(),
+                reset_available_count: 1,
+                reset_credits: vec![crate::domain::ResetCredit {
+                    id: Some("credit-1".into()),
+                    title: Some("Full reset".into()),
+                    description: None,
+                    expires_at: None,
+                    status: Some("available".into()),
+                }],
+                fetched_at: None,
+            }),
+            last_error: None,
+        }]));
+        let reset_busy = Arc::new(AtomicBool::new(false));
         let app = router(MobileServerState {
-            accounts: Arc::new(Mutex::new(Vec::new())),
+            accounts,
             config: config.clone(),
             refreshing: Arc::new(AtomicBool::new(false)),
+            reset_busy: reset_busy.clone(),
             tx,
             persist_config: false,
             last_forced_refresh: Arc::new(Mutex::new(None)),
@@ -1163,6 +1334,55 @@ mod tests {
             .unwrap();
         assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(rate_limited.headers().get(RETRY_AFTER).unwrap(), "2");
+
+        // Banked reset redemption from phone is forbidden until enabled in desktop settings.
+        let reset_body = r#"{"account_id":"openai:test","credit_id":"credit-1"}"#;
+        let reset_forbidden = app
+            .clone()
+            .oneshot(
+                Request::post("/agents-usage/api/reset-credit")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(reset_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_forbidden.status(), StatusCode::FORBIDDEN);
+
+        config.lock().unwrap().mobile.allow_banked_reset = true;
+        reset_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reset_conflict = app
+            .clone()
+            .oneshot(
+                Request::post("/agents-usage/api/reset-credit")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(reset_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_conflict.status(), StatusCode::CONFLICT);
+
+        reset_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let reset_ok = app
+            .clone()
+            .oneshot(
+                Request::post("/agents-usage/api/reset-credit")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(reset_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_ok.status(), StatusCode::ACCEPTED);
+        assert!(matches!(
+            rx.recv().await,
+            Some(WorkerCommand::ConsumeReset { account_id, credit_id })
+                if account_id == "openai:test" && credit_id == "credit-1"
+        ));
 
         let reused = app
             .oneshot(Request::get(&uri).body(Body::empty()).unwrap())

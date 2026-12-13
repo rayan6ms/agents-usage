@@ -1,6 +1,6 @@
 # Phone companion setup
 
-The phone companion is a read-only view of usage already collected by the desktop app. Provider CLIs stay installed and signed in on the desktop. The phone cannot view credentials or local paths, change account settings, or consume reset credits; its only desktop action is Refresh.
+The phone companion views usage already collected by the desktop app. Provider CLIs stay installed and signed in on the desktop. The phone cannot view credentials or local paths or change desktop settings. Refresh is always available, and consuming banked reset credits from the phone is off by default unless explicitly enabled via **Settings → Phone companion → Allow banked resets from phone**.
 
 ## Requirements and supported configurations
 

@@ -8,7 +8,7 @@ required = [
     'Cargo.toml', '.cargo/config.toml', 'build.rs', 'README.md', 'LICENSE', 'CHANGELOG.md',
     'CONTRIBUTING.md',
     'src/main.rs', 'src/accounts.rs', 'src/codex.rs', 'src/codex_http.rs', 'src/config.rs', 'src/discovery.rs', 'src/providers.rs',
-    'src/domain.rs', 'src/mobile.rs', 'src/ui_model.rs', 'ui/app.slint',
+    'src/domain.rs', 'src/mobile.rs', 'src/ui_model.rs', 'src/updater.rs', 'ui/app.slint',
     'mobile/index.html', 'mobile/app.css', 'mobile/app.js',
     'mobile/manifest.webmanifest', 'mobile/sw.js',
     'mobile/icon-192.png', 'mobile/icon-512.png',
@@ -154,6 +154,10 @@ assert '.account:last-child { border-bottom: 0; }' in mobile_css
 assert 'class="warning-icon"' in mobile_js and './warning-icon.svg' in mobile_css
 assert 'always_show_reset_counter' in mobile_js and 'pin_short_global' not in mobile_js
 assert 'show_banked_resets' in mobile_js
+assert 'allow_banked_reset' in mobile_js and 'api/reset-credit' in mobile_js
+assert 'Allow banked resets from phone' in ui
+assert 'Update available' in ui and 'install-update-requested' in ui
+assert 'CheckForUpdateIfDue' in main and 'updater::install_update' in main
 assert 'STATE_CACHE_KEY' in mobile_js and 'restoreCachedState' in mobile_js
 assert 'Always show reset counters' in ui and 'Always show 5-hour limits' not in ui
 assert 'Paste & pair' in android_main and 'Back to usage' in android_main

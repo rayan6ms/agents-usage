@@ -209,9 +209,26 @@ h1 {
 .details { overflow: hidden; }
 .detail-line { height: 22px; display: flex; align-items: center; gap: 8px; color: #f3f3f396; font-size: 10px; }
 .detail-line span:last-child { margin-left: auto; color: #f3f3f3d6; }
-.credit { min-height: 35px; padding: 4px 0; }
+.credit { min-height: 35px; padding: 4px 0; display: flex; align-items: center; gap: 8px; }
+.credit.confirming { flex-wrap: wrap; }
+.credit-info { min-width: 0; flex: 1; }
 .credit-title { color: #f3f3f3e6; font-size: 10.5px; }
 .credit-expiry { margin-top: 2px; color: #f3f3f38f; font-size: 9.5px; }
+.credit-confirm { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.credit-confirm-label { color: #f3f3f3cc; font-size: 9.5px; white-space: nowrap; }
+.tiny-action {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid #4a4d53;
+  border-radius: 5px;
+  background: transparent;
+  color: #f3f3f3;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.tiny-action:active:not(:disabled) { background: #ffffff14; }
+.tiny-action.primary { border-color: transparent; background: #4f75ff; color: #ffffff; font-weight: 600; }
+.tiny-action:disabled { opacity: 0.45; }
 
 footer { padding: 10px 12px 12px; color: #f3f3f35e; font-size: 9.5px; text-align: center; }
 

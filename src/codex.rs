@@ -525,6 +525,7 @@ pub(crate) fn normalize_snapshot(account: Value, limits: Value) -> Result<UsageS
         windows,
         reset_available_count,
         reset_credits,
+        fetched_at: Some(chrono::Utc::now().timestamp()),
     })
 }
 

@@ -83,57 +83,11 @@ impl SavedQuota {
                 .map_err(|_| "Expected quota JSON from agy usage --json.")?;
         let status_line = report.get("product").and_then(Value::as_str) == Some(ID)
             && report.get("quota").is_some_and(Value::is_object);
-        let mut windows = Vec::new();
-        let mut add_window = |id: &str, bucket: &Value| {
-            let Some((_, duration, order)) = window_kind(id) else {
-                return;
-            };
-            if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
-                return;
-            }
-            let Some(remaining) = bucket
-                .get("remaining_fraction")
-                .and_then(Value::as_f64)
-                .filter(|value| (0.0..=1.0).contains(value))
-            else {
-                return;
-            };
-            if windows
-                .iter()
-                .any(|(_, window): &(u8, QuotaWindow)| window.id == id)
-            {
-                return;
-            }
-            let reset_at = bucket
-                .get("reset_time")
-                .and_then(Value::as_str)
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-                .map(|time| time.timestamp())
-                .or_else(|| {
-                    let seconds = bucket.get("reset_in_seconds")?.as_i64()?;
-                    (seconds >= 0).then_some(())?;
-                    now.checked_add(seconds)
-                })
-                .filter(|time| {
-                    // Unused buckets can report the Unix epoch or a full rolling window.
-                    *time > 0
-                        && !(remaining == 1.0
-                            && bucket.get("description").is_none()
-                            && time.abs_diff(now.saturating_add(duration as i64 * 60)) <= 60)
-                });
-            windows.push((
-                order,
-                QuotaWindow {
-                    id: id.into(),
-                    remaining: remaining as f32,
-                    reset_at,
-                },
-            ));
-        };
+        let mut raw_buckets: Vec<(&str, &Value)> = Vec::new();
         let data = if status_line {
             if let Some(buckets) = report.get("quota").and_then(Value::as_object) {
                 for (id, bucket) in buckets {
-                    add_window(id, bucket);
+                    raw_buckets.push((id.as_str(), bucket));
                 }
             }
             &report
@@ -161,7 +115,7 @@ impl SavedQuota {
                     .flatten()
                 {
                     if let Some(id) = bucket.get("id").and_then(Value::as_str) {
-                        add_window(id, bucket);
+                        raw_buckets.push((id, bucket));
                     }
                 }
             }
@@ -169,6 +123,68 @@ impl SavedQuota {
                 .pointer("/command/data")
                 .ok_or("Antigravity did not include quota details.")?
         };
+        let weekly_active = |weekly_id: &str| {
+            raw_buckets.iter().any(|(id, bucket)| {
+                *id == weekly_id && bucket.get("disabled").and_then(Value::as_bool) != Some(true)
+            })
+        };
+        let gemini_weekly_active = weekly_active("gemini-weekly");
+        let third_party_weekly_active = weekly_active("3p-weekly");
+
+        let mut windows = Vec::new();
+        for (id, bucket) in raw_buckets {
+            let Some((_, _, order)) = window_kind(id) else {
+                continue;
+            };
+            // Antigravity marks 5-hour buckets `disabled: true` when the paired
+            // weekly limit hits 0%. Keep the 5-hour window visible as long as
+            // its model family's weekly bucket is active; still skip truly
+            // disabled buckets (such as unavailable 3p tiers).
+            if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+                let keep_disabled_short = match id {
+                    "gemini-5h" => gemini_weekly_active,
+                    "3p-5h" => third_party_weekly_active,
+                    _ => false,
+                };
+                if !keep_disabled_short {
+                    continue;
+                }
+            }
+            let Some(remaining) = bucket
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .filter(|value| (0.0..=1.0).contains(value))
+            else {
+                continue;
+            };
+            if windows
+                .iter()
+                .any(|(_, window): &(u8, QuotaWindow)| window.id == id)
+            {
+                continue;
+            }
+            let reset_at = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|time| time.timestamp())
+                .or_else(|| {
+                    let seconds = bucket.get("reset_in_seconds")?.as_i64()?;
+                    (seconds >= 0).then_some(())?;
+                    now.checked_add(seconds)
+                })
+                // Reject sentinel Unix epoch timestamps while preserving valid
+                // rolling reset timers (including unused 5-hour windows).
+                .filter(|time| *time > 0);
+            windows.push((
+                order,
+                QuotaWindow {
+                    id: id.into(),
+                    remaining: remaining as f32,
+                    reset_at,
+                },
+            ));
+        }
         if windows.is_empty() {
             return Err("Antigravity did not include any supported quota windows.");
         }
@@ -207,7 +223,7 @@ impl SavedQuota {
             let Some(id) = item.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let Some((_, duration, order)) = window_kind(id) else {
+            let Some((_, _, order)) = window_kind(id) else {
                 continue;
             };
             let Some(used_percent) = item
@@ -229,10 +245,7 @@ impl SavedQuota {
                 .and_then(Value::as_str)
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                 .map(|time| time.timestamp())
-                .filter(|time| {
-                    !(remaining == 1.0
-                        && time.abs_diff(checked_at.saturating_add(duration as i64 * 60)) <= 60)
-                });
+                .filter(|time| *time > 0);
             windows.push((
                 order,
                 QuotaWindow {
@@ -301,6 +314,7 @@ impl SavedQuota {
                 .collect(),
             reset_available_count: 0,
             reset_credits: Vec::new(),
+            fetched_at: Some(self.saved_at),
         }
     }
 
@@ -996,6 +1010,7 @@ async fn fetch_t3_plan_tier(executable: &Path, profile: &Path) -> Option<String>
 pub async fn read_t3_account(
     profile: &Path,
     cached_plan: Option<String>,
+    previous_fetched_at: Option<i64>,
 ) -> Result<ProviderReading, ProviderError> {
     let email = local_email(profile).ok_or_else(|| {
         ProviderError::Message(
@@ -1004,32 +1019,53 @@ pub async fn read_t3_account(
     })?;
     let executable = managed_executable(profile).or_else(locate_agy_executable);
     let cli_error = if let Some(executable) = executable {
-        let isolated = WarmProfileCliHome::prepare(profile).await.map_err(|_| {
-            ProviderError::Message("Could not prepare isolated Antigravity CLI environment".into())
-        })?;
-        let output = run_agy_usage_cli(&executable, Some(isolated.path()), isolated.path()).await;
-        drop(isolated);
-        match output {
-            Ok(mut report) => {
-                report.email = Some(email);
-                if report.plan.is_none() {
-                    report.plan = cached_plan;
-                }
-                if report.plan.is_none() {
-                    report.plan = fetch_t3_plan_tier(&executable, profile).await;
-                }
-                return Ok(ProviderReading {
-                    snapshot: report.snapshot(),
-                    notice: None,
-                });
+        let mut last_error = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            Err(error) => error,
+            let isolated = WarmProfileCliHome::prepare(profile).await.map_err(|_| {
+                ProviderError::Message(
+                    "Could not prepare isolated Antigravity CLI environment".into(),
+                )
+            })?;
+            let output =
+                run_agy_usage_cli(&executable, Some(isolated.path()), isolated.path()).await;
+            drop(isolated);
+            match output {
+                Ok(mut report) => {
+                    report.email = Some(email);
+                    if report.plan.is_none() {
+                        report.plan = cached_plan;
+                    }
+                    if report.plan.is_none() {
+                        report.plan = fetch_t3_plan_tier(&executable, profile).await;
+                    }
+                    return Ok(ProviderReading {
+                        snapshot: report.snapshot(),
+                        notice: None,
+                    });
+                }
+                Err(error @ (CliRefreshError::AuthRequired | CliRefreshError::UpdateRequired)) => {
+                    last_error = Some(error);
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
         }
+        last_error.unwrap_or(CliRefreshError::NotFound)
     } else {
         CliRefreshError::NotFound
     };
 
-    if let Some(mut cached) = read_t3_cache_for_profile(profile) {
+    // Only fall back to T3 Code's local cache when it is strictly newer than
+    // what we already display; otherwise an older cached reading would regress
+    // remaining quota upward when the live CLI fails or times out.
+    if let Some(mut cached) = read_t3_cache_for_profile(profile)
+        && previous_fetched_at.is_none_or(|prev| cached.saved_at > prev)
+    {
         cached.email = Some(email);
         if cached.plan.is_none() {
             cached.plan = cached_plan;
@@ -1217,7 +1253,7 @@ mod tests {
         );
         let windows = report.snapshot().windows;
         assert_eq!(windows[0].label.as_deref(), Some("5-hour"));
-        assert_eq!(windows[0].resets_at, None);
+        assert_eq!(windows[0].resets_at, Some(18000));
         assert_eq!(windows[1].label.as_deref(), Some("Weekly"));
         assert_eq!(windows[1].resets_at, Some(3601));
         assert!(!serde_json::to_string(&report).unwrap().contains("private"));
@@ -1267,6 +1303,42 @@ mod tests {
         // Non-antigravity T3 cache files must be ignored.
         let codex_cache = json!({"driver": "codex", "usageLimits": {"checkedAt": "2026-11-23T09:32:57Z", "windows": [{"id": "gemini-weekly", "usedPercent": 50.0}]}});
         assert!(SavedQuota::parse_t3_cache(codex_cache.to_string().as_bytes()).is_none());
+    }
+
+    #[test]
+    fn disabled_five_hour_window_is_kept_when_weekly_limit_is_exhausted_and_full_timers_preserved() {
+        let payload = json!({"status":"SUCCESS", "command":{"name":"usage", "data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"id":"gemini-weekly","remaining_fraction":0.0,"reset_time":"2026-12-14T22:14:24Z"},
+                {"id":"gemini-5h","remaining_fraction":1.0,"disabled":true,"description":"You have hit your weekly limit, the 5-hour limit does not currently apply."}
+            ]},
+            {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-weekly","remaining_fraction":1.0,"disabled":true},
+                {"id":"3p-5h","remaining_fraction":1.0,"disabled":true}
+            ]}
+        ]}}});
+        let (report, _) = SavedQuota::parse(payload.to_string().as_bytes(), 1_797_122_000).unwrap();
+        let snap = report.snapshot();
+        let labels: Vec<_> = snap.windows.iter().filter_map(|w| w.label.as_deref()).collect();
+        assert_eq!(labels, vec!["5-hour", "Weekly"]);
+        assert_eq!(snap.windows[0].used_percent, 0.0);
+        assert_eq!(snap.windows[1].used_percent, 100.0);
+
+        // Full 5-hour timer on an unused T3 cache window must be preserved.
+        let cache = json!({
+            "driver": "antigravity",
+            "usageLimits": {
+                "checkedAt": "2026-12-13T00:39:22.303Z",
+                "windows": [
+                    {"id": "gemini-5h", "usedPercent": 0, "resetsAt": "2026-12-13T05:39:24.000Z", "windowDurationMins": 300},
+                    {"id": "gemini-weekly", "usedPercent": 0, "resetsAt": "2026-12-19T23:43:56.000Z", "windowDurationMins": 10080}
+                ]
+            }
+        });
+        let parsed = SavedQuota::parse_t3_cache(cache.to_string().as_bytes()).unwrap();
+        let snap = parsed.snapshot();
+        assert!(snap.windows[0].resets_at.is_some());
+        assert_eq!(snap.fetched_at, Some(parsed.saved_at));
     }
 
     #[test]
@@ -1399,7 +1471,7 @@ mod tests {
         let found = t3_candidates(&home);
         assert!(!found.is_empty(), "No T3 Antigravity profiles found");
         for candidate in found {
-            let reading = read_t3_account(&candidate.home, None).await.unwrap();
+            let reading = read_t3_account(&candidate.home, None, None).await.unwrap();
             assert!(!reading.snapshot.windows.is_empty());
             println!(
                 "Antigravity live: email={:?} plan={:?} windows={}",
