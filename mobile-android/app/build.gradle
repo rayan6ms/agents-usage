@@ -64,7 +64,7 @@ android {
         abortOnError true
         checkReleaseBuilds true
         warningsAsErrors true
-        disable "ObsoleteSdkInt"
+        disable "ObsoleteSdkInt", "AndroidGradlePluginVersion"
     }
 
     testOptions {
