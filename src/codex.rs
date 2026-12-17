@@ -261,7 +261,10 @@ pub async fn read_openai_account(
     let mut last_error = None;
     for attempt in 1..=READ_ATTEMPTS {
         let reading = match crate::codex_http::read_if_supported(codex_home).await {
-            Ok(Some(snapshot)) => return Ok(snapshot),
+            Ok(Some(mut snapshot)) => {
+                snapshot.quota_identity = crate::cliproxyapi::quota_identity(crate::providers::OPENAI, codex_home);
+                return Ok(snapshot);
+            }
             Ok(None) => {
                 let _permit = cli_semaphore
                     .acquire()
@@ -272,7 +275,8 @@ pub async fn read_openai_account(
             Err(error) => Err(error),
         };
         match reading {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                snapshot.quota_identity = crate::cliproxyapi::quota_identity(crate::providers::OPENAI, codex_home);
                 if attempt > 1 {
                     eprintln!(
                         "Codex read recovered: {} succeeded on attempt {attempt}/{READ_ATTEMPTS}",
@@ -519,6 +523,7 @@ pub(crate) fn normalize_snapshot(account: Value, limits: Value) -> Result<UsageS
 
     let (reset_available_count, reset_credits) = normalize_reset_credits(&limits);
     Ok(UsageSnapshot {
+        quota_identity: None,
         email,
         plan_type,
         bucket_name,
@@ -567,6 +572,7 @@ fn normalize_windows(result: &Value) -> (Option<String>, Vec<RateWindow>) {
         let Some(value) = bucket.get(field).and_then(Value::as_object) else { continue; };
         let Some(used) = value.get("usedPercent").and_then(Value::as_f64) else { continue; };
         windows.push(RateWindow {
+            pool_id: None,
             label: None,
             used_percent: (used as f32).clamp(0.0, 100.0),
             duration_mins: value.get("windowDurationMins").and_then(Value::as_u64),

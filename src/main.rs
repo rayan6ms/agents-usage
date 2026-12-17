@@ -5,6 +5,7 @@ mod codex;
 mod codex_http;
 mod accounts;
 mod antigravity;
+mod cliproxyapi;
 mod config;
 mod discovery;
 mod domain;
@@ -970,8 +971,8 @@ fn render_ui(
     let records = accounts.lock().map(|value| value.clone()).unwrap_or_default();
     let cfg = config.lock().map(|value| value.clone()).unwrap_or_default();
     sync_provider_icons(ui);
-    let (model, enabled_count) = ui_model::model(&records, &cfg);
-    let dashboard_height = ui_model::panel_height(&records, &cfg);
+    let (model, _) = ui_model::model(&records, &cfg);
+    let (dashboard, enabled_count, dashboard_height) = ui_model::dashboard_model(&records, &cfg);
     let height = if ui.get_settings_visible() {
         ui.get_settings_height_px()
     } else {
@@ -979,6 +980,9 @@ fn render_ui(
     };
     ui.set_dashboard_height_px(dashboard_height);
     ui.set_accounts(model);
+    ui.set_dashboard_accounts(dashboard);
+    ui.set_has_cliproxyapi_accounts(records.iter().any(|r| cliproxyapi::is_provider(&r.provider_id)));
+    ui.set_group_cliproxyapi_accounts(cfg.group_cliproxyapi_accounts);
     ui.set_enabled_account_count(enabled_count as i32);
     ui.set_blur_emails(cfg.blur_emails);
     ui.set_blur_names(cfg.blur_names);
@@ -1169,6 +1173,22 @@ fn reconcile_cached_accounts(
 }
 
 fn reconcile_live_accounts(records: &mut Vec<AccountRecord>, config: &mut AppConfig, discover: bool) {
+    for record in records.iter_mut().filter(|r| cliproxyapi::is_provider(&r.provider_id)) {
+        if let Some((email, quota_identity)) = cliproxyapi::local_identity(&record.provider_id, &record.home) {
+            if normalized_account_email(email.as_deref()) != normalized_account_email(record.snapshot.as_ref().and_then(|s| s.email.as_deref()))
+                || quota_identity != record.snapshot.as_ref().and_then(|s| s.quota_identity.clone()) {
+                let mut snapshot = accounts::identity_snapshot(email.clone().unwrap_or_default());
+                snapshot.email = email.clone();
+                snapshot.quota_identity = quota_identity;
+                record.snapshot = Some(snapshot);
+                record.last_error = None;
+                record.confirm_credit_id.clear();
+                record.name_revealed = false;
+                record.email_revealed = false;
+            }
+            config::preference_for_provider_mut(config, &record.provider_id, &record.home).identity_email = email;
+        }
+    }
     let cache = records.iter().filter_map(|r| r.snapshot.clone().map(|snapshot| CachedUsage {
         provider_id: r.provider_id.clone(), home: r.home.clone(), snapshot,
     })).collect();
@@ -1683,6 +1703,7 @@ async fn discover_new_accounts(
                     None => None,
                 },
                 Err(_) if candidate.provider_id == antigravity::ID => antigravity::local_email(&candidate.home),
+                Err(_) if cliproxyapi::is_provider(&candidate.provider_id) => cliproxyapi::local_email(&candidate.home),
                 Err(_) => None,
             };
             Some((order, candidate, result, identity_email))
@@ -1723,6 +1744,7 @@ async fn discover_new_accounts(
                     .and_then(|identity| cached_by_identity.get(&(candidate.provider_id.clone(), identity)).cloned());
                 if let Some(email) = identity_email {
                     let snapshot = cached_snapshot.unwrap_or_else(|| UsageSnapshot {
+                        quota_identity: None,
                         email: Some(email.clone()),
                         plan_type: None,
                         bucket_name: None,
@@ -1757,6 +1779,7 @@ async fn discover_new_accounts(
                     continue;
                 }
                 let snapshot = UsageSnapshot {
+                    quota_identity: None,
                     email: None,
                     plan_type: None,
                     bucket_name: Some(providers::display_name(&candidate.provider_id).into()),
@@ -2919,6 +2942,18 @@ fn main() -> Result<(), slint::PlatformError> {
         let last_anchor = last_anchor_shared.clone();
         let tx = tx.clone();
         ui.on_account_toggle_details(move |id| {
+            if id.starts_with(cliproxyapi::GROUP_PREFIX) {
+                if let Ok(mut cfg) = config.lock() {
+                    if cfg.expanded_cliproxyapi_groups.iter().any(|key| key == id.as_str()) {
+                        cfg.expanded_cliproxyapi_groups.retain(|key| key != id.as_str());
+                    } else {
+                        cfg.expanded_cliproxyapi_groups.push(id.to_string());
+                    }
+                }
+                send(&tx, WorkerCommand::PersistSettings);
+                if let Some(ui) = ui_weak.upgrade() { render_ui(&ui, &accounts, &config, &last_anchor, None); }
+                return;
+            }
             let changed = if let Ok(mut records) = accounts.lock() {
                 if let Some(record) = records.iter_mut().find(|record| record.id == id.as_str()) {
                     record.expanded = !record.expanded;
@@ -3059,6 +3094,18 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = tx.clone();
         ui.on_color_reset_timers_changed(move |value| {
             if let Ok(mut cfg) = config_arc.lock() { cfg.color_reset_timers = value; }
+            if let Some(ui) = ui_weak.upgrade() { render_ui(&ui, &accounts, &config_arc, &last_anchor, None); }
+            send(&tx, WorkerCommand::PersistSettings);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let accounts = accounts.clone();
+        let config_arc = config.clone();
+        let last_anchor = last_anchor_shared.clone();
+        let tx = tx.clone();
+        ui.on_group_cliproxyapi_accounts_changed(move |value| {
+            if let Ok(mut cfg) = config_arc.lock() { cfg.group_cliproxyapi_accounts = value; }
             if let Some(ui) = ui_weak.upgrade() { render_ui(&ui, &accounts, &config_arc, &last_anchor, None); }
             send(&tx, WorkerCommand::PersistSettings);
         });
@@ -3486,6 +3533,7 @@ mod tests {
         fs::create_dir_all(&current_home).unwrap();
         let email = "same@example.com";
         let snapshot = UsageSnapshot {
+            quota_identity: None,
             email: Some(email.into()),
             plan_type: Some("plus".into()),
             bucket_name: Some("codex".into()),
@@ -3525,6 +3573,32 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert_eq!(cache[0].home, config.accounts[0].home);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn proxy_identity_changes_clear_cached_quota_even_without_an_email() {
+        let root = std::env::temp_dir().join(format!("agents-usage-proxy-identity-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let home = root.join("account.json");
+        for email in [Some("same@example.com"), None] {
+            fs::write(&home, serde_json::json!({"type":"codex","email":email,"account_id":"new-workspace"}).to_string()).unwrap();
+            let pref = AccountPreference { provider_id: "cliproxyapi:codex".into(), home: home.clone(), display_name: Some("My proxy account".into()), ..AccountPreference::default() };
+            let mut config = AppConfig { accounts: vec![pref.clone()], ..AppConfig::default() };
+            let mut snapshot = crate::accounts::identity_snapshot(email.unwrap_or_default().into());
+            snapshot.email = email.map(str::to_string);
+            snapshot.quota_identity = Some("openai:old-workspace".into());
+            snapshot.windows.push(crate::domain::RateWindow { pool_id: None, label: None, used_percent: 80.0, duration_mins: Some(300), resets_at: None });
+            let mut records = vec![placeholder_record(&pref, 0, Some(snapshot)).unwrap()];
+            records[0].last_error = Some("Old error".into());
+            super::reconcile_live_accounts(&mut records, &mut config, false);
+            let snapshot = records[0].snapshot.as_ref().unwrap();
+            assert!(snapshot.windows.is_empty());
+            assert_eq!(snapshot.quota_identity.as_deref(), Some("openai:new-workspace"));
+            assert_eq!(snapshot.email.as_deref(), email);
+            assert!(records[0].last_error.is_none());
+            assert_eq!(records[0].display_name, "My proxy account");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3628,6 +3702,7 @@ mod tests {
         fs::write(root.join("auth.json"), b"{}").unwrap();
         let preference = AccountPreference { home: root.clone(), ..AccountPreference::default() };
         let snapshot = UsageSnapshot {
+            quota_identity: None,
             email: Some("cached@example.com".into()),
             plan_type: Some("free".into()),
             bucket_name: Some("codex".into()),
@@ -3694,6 +3769,7 @@ mod tests {
             provider_id: antigravity::ID.into(),
             home: manual,
             snapshot: UsageSnapshot {
+                quota_identity: None,
                 email: Some("first@example.com".into()),
                 plan_type: Some("Google AI Pro".into()),
                 bucket_name: Some("Antigravity".into()),
@@ -3782,17 +3858,20 @@ mod tests {
     fn stale_snapshots_are_rejected_and_unexpired_reset_timers_are_preserved() {
         let now = 1_800_000_000_i64;
         let existing = UsageSnapshot {
+            quota_identity: None,
             email: Some("user@example.com".into()),
             plan_type: Some("Google AI Pro".into()),
             bucket_name: Some("Antigravity".into()),
             windows: vec![
                 crate::domain::RateWindow {
+                    pool_id: None,
                     label: Some("5-hour".into()),
                     used_percent: 40.0,
                     duration_mins: Some(300),
                     resets_at: Some(now + 3_600),
                 },
                 crate::domain::RateWindow {
+                    pool_id: None,
                     label: Some("Weekly".into()),
                     used_percent: 80.0,
                     duration_mins: Some(10_080),
@@ -3813,12 +3892,14 @@ mod tests {
             fetched_at: Some(now + 10),
             windows: vec![
                 crate::domain::RateWindow {
+                    pool_id: None,
                     label: Some("5-hour".into()),
                     used_percent: 42.0,
                     duration_mins: Some(300),
                     resets_at: None,
                 },
                 crate::domain::RateWindow {
+                    pool_id: None,
                     label: Some("Weekly".into()),
                     used_percent: 82.0,
                     duration_mins: Some(10_080),

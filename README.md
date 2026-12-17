@@ -31,10 +31,13 @@ Launch Agents Usage, then click its tray icon to open the usage panel. The app d
 | Google Antigravity | Antigravity CLI 1.5.22+, T3 Code cache, or manual import | Quota windows and reset times |
 | Cursor | Cursor Agent CLI sign-in and authenticated usage summary | Included, Auto, and API usage; individual and team-plan fallbacks |
 | xAI Grok | Grok CLI sign-in and authenticated billing API | Included-credit usage and its weekly or monthly reset |
+| CLIProxyAPI | Local proxy auth files | Codex, Claude, and Gemini pools; optional grouped bars |
 
 Quota capabilities are deliberately provider-specific. Agents Usage does not invent periods or derive quota from billing cost. See [provider support and troubleshooting](docs/providers.md) for the exact prerequisites, authenticated sources, and fallback behavior.
 
 Settings let you rename, recolor, reorder, disable, and expand accounts. You can blur account names and emails, keep reset counters visible without expanding account details, choose preset or custom account colors, and optionally color reset timers from red toward green as the reset approaches. Usage bars can follow each account color, shift from green to red as quota is spent, or share one custom color.
+
+When local CLIProxyAPI credentials are detected, **Group CLIProxyAPI accounts** combines accounts from each auth directory into one familiar row. Each provider quota pool has its own thin bar with up to six segments; the last segment represents overflow when needed. The count, such as `2/3`, means accounts with remaining quota in that pool. Expand the row to inspect all pools and individual accounts. This display option starts off.
 
 Refreshes update accounts independently, preserve the last valid data when one account fails, and check for newly signed-in providers. The last valid usage is also cached locally so the panel has useful data immediately; a fresh check runs when the panel is opened or Refresh is pressed. Opening the panel also checks GitHub Releases at most once every 24 hours and shows an inline **Update available** action in the header so standalone installations can verify, install, and restart in place.
 

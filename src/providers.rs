@@ -90,6 +90,15 @@ impl From<codex::CodexError> for ProviderError {
 }
 
 pub fn display_name(provider_id: &str) -> &'static str {
+    if crate::cliproxyapi::is_provider(provider_id) {
+        return match provider_id.strip_prefix(crate::cliproxyapi::PREFIX) {
+            Some("codex") => "CLIProxyAPI · Codex",
+            Some("claude") => "CLIProxyAPI · Claude",
+            Some("gemini") => "CLIProxyAPI · Gemini",
+            Some("antigravity") => "CLIProxyAPI · Antigravity",
+            _ => "CLIProxyAPI",
+        };
+    }
     match provider_id {
         OPENAI => "OpenAI Codex",
         OPENCODE => "OpenCode Go",
@@ -177,6 +186,7 @@ pub fn candidates(config: &AppConfig) -> Vec<ProviderCandidate> {
         }
     }
 
+    candidates.extend(crate::cliproxyapi::candidates(config));
     let mut seen = HashSet::new();
     candidates.retain(|candidate| {
         let home = candidate
@@ -189,6 +199,9 @@ pub fn candidates(config: &AppConfig) -> Vec<ProviderCandidate> {
 }
 
 pub fn is_marked(provider_id: &str, home: &Path) -> bool {
+    if crate::cliproxyapi::is_provider(provider_id) {
+        return crate::cliproxyapi::is_marked(provider_id, home);
+    }
     match provider_id {
         OPENAI => discovery::is_marked_codex_home(home),
         OPENCODE => home.join("auth.json").is_file(),
@@ -217,6 +230,9 @@ pub async fn read_account_with_plan(
     previous_fetched_at: Option<i64>,
     cli_semaphore: &Semaphore,
 ) -> Result<ProviderReading, ProviderError> {
+    if crate::cliproxyapi::is_provider(&candidate.provider_id) {
+        return crate::cliproxyapi::read_account(candidate).await;
+    }
     match candidate.provider_id.as_str() {
         OPENAI => {
             let codex_path = codex_path.ok_or_else(|| {
@@ -265,17 +281,17 @@ pub(crate) fn http_client(provider: &'static str) -> Result<Client, ProviderErro
     }
 }
 
-fn cached_gemini_project(key: &str) -> Option<String> {
+pub(crate) fn cached_gemini_project(key: &str) -> Option<String> {
     gemini_project_cache().lock().ok()?.get(key).cloned()
 }
 
-fn store_gemini_project(key: String, project: String) {
+pub(crate) fn store_gemini_project(key: String, project: String) {
     if let Ok(mut cache) = gemini_project_cache().lock() {
         cache.insert(key, project);
     }
 }
 
-fn invalidate_gemini_project(key: &str) {
+pub(crate) fn invalidate_gemini_project(key: &str) {
     if let Ok(mut cache) = gemini_project_cache().lock() {
         cache.remove(key);
     }
@@ -434,6 +450,7 @@ fn normalize_opencode_usage(value: &Value, now: i64) -> Vec<RateWindow> {
                 .find_map(|key| timestamp(window.get(key)))
         });
         windows.push(RateWindow {
+            pool_id: None,
             label: Some(label.into()),
             used_percent: (used_percent as f32).clamp(0.0, 100.0),
             duration_mins: duration,
@@ -598,7 +615,7 @@ fn claude_email(home: &Path) -> Option<String> {
     })
 }
 
-fn normalize_claude_usage(value: &Value) -> Vec<RateWindow> {
+pub(crate) fn normalize_claude_usage(value: &Value) -> Vec<RateWindow> {
     let mut rows = Vec::new();
     let mut entries: Vec<(String, &Value)> = if let Some(array) = value.as_array() {
         array
@@ -670,6 +687,7 @@ fn normalize_claude_usage(value: &Value) -> Vec<RateWindow> {
             _ => None,
         };
         let row = RateWindow {
+            pool_id: None,
             label: Some(label),
             used_percent: (used_percent as f32).clamp(0.0, 100.0),
             duration_mins,
@@ -986,7 +1004,7 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, ProviderError> {
         .collect()
 }
 
-fn normalize_gemini_quota(quota: &Value) -> Vec<RateWindow> {
+pub(crate) fn normalize_gemini_quota(quota: &Value) -> Vec<RateWindow> {
     let mut windows = quota
         .get("buckets")
         .and_then(Value::as_array)
@@ -1011,6 +1029,7 @@ fn normalize_gemini_quota(quota: &Value) -> Vec<RateWindow> {
                 _ => "Gemini".into(),
             };
             Some(RateWindow {
+                pool_id: bucket.get("bucketId").or_else(|| bucket.get("bucket_id")).and_then(Value::as_str).map(str::to_string),
                 label: Some(label),
                 used_percent: ((1.0 - remaining).clamp(0.0, 1.0) * 100.0) as f32,
                 duration_mins: None,
@@ -1233,6 +1252,7 @@ fn normalize_cursor_usage(value: &Value) -> Vec<RateWindow> {
         _ => None,
     };
     let make_window = |label: &str, used_percent: f64| RateWindow {
+        pool_id: None,
         label: Some(label.into()),
         used_percent: (used_percent as f32).clamp(0.0, 100.0),
         duration_mins,
@@ -1539,6 +1559,7 @@ fn normalize_grok_usage(value: &Value) -> Vec<RateWindow> {
         _ => "Included credits",
     };
     vec![RateWindow {
+        pool_id: None,
         label: Some(label.into()),
         used_percent: (used_percent as f32).clamp(0.0, 100.0),
         duration_mins,
@@ -1600,6 +1621,7 @@ fn snapshot(
     windows: Vec<RateWindow>,
 ) -> UsageSnapshot {
     UsageSnapshot {
+        quota_identity: None,
         email,
         plan_type: None,
         bucket_name: bucket_name.map(str::to_string),

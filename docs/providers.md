@@ -13,8 +13,19 @@ Agents Usage discovers providers from the same local state their official comman
 | [Google Antigravity](https://antigravity.google/docs/cli/commands/usage) | Signed in to Google’s Antigravity CLI (`agy`) 1.5.22+ or T3 Code | Official `agy usage --json` command, T3 Code’s local status cache, or stdin import | Reported quota windows and reset times |
 | [Cursor](https://docs.cursor.com/en/cli/reference/authentication) | Cursor Agent CLI on `PATH`, signed in | Cursor's authenticated usage-summary endpoint | Included, Auto, and API usage; individual and team-plan fallbacks |
 | [xAI Grok](https://x.ai/news/grok-build-cli) | Grok CLI sign-in | Grok CLI's authenticated billing endpoint | Included-credit usage and the returned weekly or monthly period |
+| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) | Local proxy auth JSON files | First-party quota endpoints using the proxy's existing access tokens | Codex, Claude, and Gemini pools; optional grouping |
 
 Cursor and Grok do not currently document these usage endpoints as stable public APIs. Agents Usage follows the authenticated, first-party request formats used by current CLI/account integrations, validates the returned periods and percentages, and keeps the last successful snapshot when a request is unavailable or rate-limited. It never derives a bar from spend or invents a quota period.
+
+## CLIProxyAPI
+
+Press **Refresh** to discover typed auth JSON files directly inside `~/.cli-proxy-api`. Agents Usage also checks the top-level `auth-dir` in `~/.config/cli-proxy-api/config.yaml`, `~/.config/cliproxyapi/config.yaml`, and `~/.cli-proxy-api/config.yaml`; the first two honor `XDG_CONFIG_HOME`. Use an absolute or `~/` path there. Relative paths depend on the proxy's working directory and cannot be inferred reliably.
+
+For another local auth directory, set `additional_cliproxyapi_auth_dirs = ["/absolute/path/to/auths"]` in Agents Usage's `config.toml`, or supply a platform path list through `AGENTS_USAGE_CLIPROXYAPI_AUTH_DIRS`. The directory must be readable by Agents Usage. Remote proxies and container-only credentials are not discovered through the management API, and no management key is requested.
+
+Codex keeps each returned period, including monthly, code-review, and additional quota pools. Claude keeps its session, weekly, and scoped limits. Gemini uses Code Assist quotas. For Antigravity subscription quota, sign in to the standalone CLI or T3 Code. Disabled credentials are reported without making quota requests. Unsupported credential types and missing quotas show an unavailable notice rather than a full bar. CLIProxyAPI remains responsible for signing in and refreshing its credentials; Agents Usage never rewrites them.
+
+**Settings → Group CLIProxyAPI accounts** combines enabled accounts from each auth directory into one row using the existing chevron and bar layout. Different providers, periods, and pool IDs remain separate. Each bar has at most six segments; more than six accounts use five individual segments plus a neutral overflow segment. Expand to see every account and its own reset timers. `2/3` means two of three accounts have known remaining quota in that pool, not an average percentage or a guarantee that a model is routable. Unknown segments are unfilled with a center marker. Repeated Codex account IDs count once, and a matching native Codex row is hidden from the grouped dashboard; all original accounts remain in Settings. Emails alone never merge accounts.
 
 ## Discovery and refresh behavior
 
@@ -53,3 +64,5 @@ In Agents Usage, **Settings → Antigravity quota → Copy import command** copi
 - **Gemini says sign-in expired or Code Assist is unavailable:** run `gemini`, select Google sign-in, and complete any project or eligibility prompt there.
 - **Cursor is missing or expired:** install Cursor Agent CLI and run `cursor-agent login`, then Refresh.
 - **Grok is missing or expired:** install Grok CLI and complete its login flow. Agents Usage asks the CLI to refresh an expired session once before reporting that login is required.
+- **CLIProxyAPI is missing:** check its local auth directory and use an explicit absolute directory setting if its config lives elsewhere. Press Refresh after changes.
+- **CLIProxyAPI quota sign-in expired:** let CLIProxyAPI refresh or sign in again, then Refresh in Agents Usage. Native CLI login commands do not manage proxy credentials.

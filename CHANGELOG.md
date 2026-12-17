@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0 — 2026-12-17
+
+- Add CLIProxyAPI provider discovery and first-party quota reading for local Codex, Claude, and Gemini proxy auth files (`~/.cli-proxy-api`, `config.yaml` `auth-dir`, `additional_cliproxyapi_auth_dirs`, and `AGENTS_USAGE_CLIPROXYAPI_AUTH_DIRS`).
+- Add **Settings → Group CLIProxyAPI accounts** to combine enabled accounts per auth directory into a single segmented dashboard row (up to 6 segments per quota pool with expandable individual accounts and desktop + phone companion support).
+
 ## 0.5.12 — 2026-12-12
 
 - Show a rolling 5-hour reset timer on full (100%) Antigravity 5-hour windows when Google omits `reset_time` (such as when the weekly limit is exhausted), matching Codex's 5-hour display.

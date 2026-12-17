@@ -19,6 +19,12 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub reset_clock_24_hour: bool,
     #[serde(default)]
+    pub group_cliproxyapi_accounts: bool,
+    #[serde(default)]
+    pub expanded_cliproxyapi_groups: Vec<String>,
+    #[serde(default)]
+    pub additional_cliproxyapi_auth_dirs: Vec<PathBuf>,
+    #[serde(default)]
     pub usage_bar_color_mode: UsageBarColorMode,
     #[serde(default = "default_usage_bar_custom_color")]
     pub usage_bar_custom_color: String,
@@ -51,6 +57,9 @@ impl Default for AppConfig {
             color_reset_timers: false,
             show_reset_clock_time: false,
             reset_clock_24_hour: true,
+            group_cliproxyapi_accounts: false,
+            expanded_cliproxyapi_groups: Vec::new(),
+            additional_cliproxyapi_auth_dirs: Vec::new(),
             usage_bar_color_mode: UsageBarColorMode::default(),
             usage_bar_custom_color: default_usage_bar_custom_color(),
             always_show_reset_counter: false,
@@ -518,6 +527,8 @@ pin_short = false
         let config: AppConfig = toml::from_str("schema_version = 1\n").unwrap();
         assert!(!config.blur_names);
         assert!(!config.color_reset_timers);
+        assert!(!config.group_cliproxyapi_accounts);
+        assert!(config.expanded_cliproxyapi_groups.is_empty());
         assert!(!config.always_show_reset_counter);
         assert!(config.show_banked_resets);
         assert!(config.show_plan_badges);
@@ -592,11 +603,24 @@ port = 3765
     }
 
     #[test]
+    fn cliproxyapi_preferences_round_trip() {
+        let config = AppConfig {
+            group_cliproxyapi_accounts: true,
+            expanded_cliproxyapi_groups: vec!["cliproxyapi-group:/fixture".into()],
+            ..AppConfig::default()
+        };
+        let restored: AppConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(restored.group_cliproxyapi_accounts);
+        assert_eq!(restored.expanded_cliproxyapi_groups, config.expanded_cliproxyapi_groups);
+    }
+
+    #[test]
     fn usage_cache_round_trips_without_authentication_data() {
         let cache = vec![CachedUsage {
             provider_id: "openai".into(),
             home: "/tmp/example".into(),
             snapshot: UsageSnapshot {
+                quota_identity: None,
                 email: Some("cached@example.com".into()),
                 plan_type: Some("plus".into()),
                 bucket_name: Some("codex".into()),

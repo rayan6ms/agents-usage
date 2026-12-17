@@ -1,7 +1,7 @@
 use crate::WorkerCommand;
 use crate::config;
 use crate::config::{AppConfig, MobileConfig, MobileDevice, MobilePairing};
-use crate::domain::{AccountRecord, RateWindow};
+use crate::domain::AccountRecord;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HeaderName, LOCATION, SET_COOKIE,
@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use slint::Model;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,7 @@ const PROVIDER_ANTHROPIC: &str = include_str!("../assets/providers/anthropic.svg
 const PROVIDER_GOOGLE: &str = include_str!("../assets/providers/gemini.svg");
 const PROVIDER_CURSOR: &str = include_str!("../assets/providers/cursor.svg");
 const PROVIDER_XAI: &str = include_str!("../assets/providers/xai.svg");
+const PROVIDER_CLIPROXYAPI: &str = include_str!("../assets/providers/cliproxyapi.svg");
 const ICON_192: &[u8] = include_bytes!("../mobile/icon-192.png");
 const ICON_512: &[u8] = include_bytes!("../mobile/icon-512.png");
 
@@ -80,7 +82,34 @@ struct MobileSnapshot {
     show_banked_resets: bool,
     allow_banked_reset: bool,
     show_plan_badges: bool,
+    groups: Vec<MobileGroup>,
+    hidden_account_keys: Vec<usize>,
     accounts: Vec<MobileAccount>,
+}
+
+#[derive(Serialize)]
+struct MobileGroup {
+    key: usize,
+    member_keys: Vec<usize>,
+    account_count: String,
+    expanded: bool,
+    error: Option<String>,
+    pools: Vec<MobileGroupPool>,
+}
+
+#[derive(Serialize)]
+struct MobileGroupPool {
+    label: String,
+    summary: String,
+    segments: Vec<MobileGroupSegment>,
+}
+
+#[derive(Serialize)]
+struct MobileGroupSegment {
+    label: String,
+    remaining: f32,
+    color: String,
+    known: bool,
 }
 
 #[derive(Serialize)]
@@ -98,9 +127,17 @@ struct MobileAccount {
     pin_short: bool,
     expanded: bool,
     error: Option<String>,
-    windows: Vec<RateWindow>,
+    windows: Vec<MobileWindow>,
     reset_available_count: u32,
     reset_credits: Vec<MobileResetCredit>,
+}
+
+#[derive(Serialize)]
+struct MobileWindow {
+    label: Option<String>,
+    used_percent: f32,
+    duration_mins: Option<u64>,
+    resets_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -261,6 +298,7 @@ async fn provider_icon(AxumPath(provider): AxumPath<String>) -> Response {
         "google" => PROVIDER_GOOGLE,
         "cursor" => PROVIDER_CURSOR,
         "xai" => PROVIDER_XAI,
+        "cliproxyapi" => PROVIDER_CLIPROXYAPI,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     static_response(icon.as_bytes(), "image/svg+xml", "public, max-age=86400")
@@ -409,6 +447,7 @@ async fn api_state(State(state): State<MobileServerState>, headers: HeaderMap) -
         .map(|value| value.clone())
         .unwrap_or_default();
     let show_antigravity_third_party_limits = config.show_antigravity_third_party_limits;
+    let (groups, hidden_account_keys) = mobile_groups(&accounts, &config);
     let accounts = accounts
         .into_iter()
         .enumerate()
@@ -430,6 +469,8 @@ async fn api_state(State(state): State<MobileServerState>, headers: HeaderMap) -
         show_banked_resets: config.show_banked_resets,
         allow_banked_reset: config.mobile.allow_banked_reset,
         show_plan_badges: config.show_plan_badges,
+        groups,
+        hidden_account_keys,
         accounts,
     };
     let mut response = Json(snapshot).into_response();
@@ -621,6 +662,7 @@ fn mobile_account(
     let mut snapshot = account
         .snapshot
         .unwrap_or_else(|| crate::domain::UsageSnapshot {
+            quota_identity: None,
             email: None,
             plan_type: None,
             bucket_name: None,
@@ -670,7 +712,7 @@ fn mobile_account(
     MobileAccount {
         key,
         id: account.id,
-        provider_id: account.provider_id,
+        provider_id: crate::cliproxyapi::native_provider(&account.provider_id).into(),
         masked_display_name: crate::ui_model::mask_account_name(&account.display_name),
         display_name: account.display_name,
         color: account.color_name,
@@ -680,10 +722,42 @@ fn mobile_account(
         pin_short: account.pin_short,
         expanded: account.expanded,
         error: account.last_error,
-        windows: snapshot.windows,
+        windows: snapshot.windows.into_iter().map(|window| MobileWindow {
+            label: window.label,
+            used_percent: window.used_percent,
+            duration_mins: window.duration_mins,
+            resets_at: window.resets_at,
+        }).collect(),
         reset_available_count,
         reset_credits,
     }
+}
+
+fn mobile_groups(accounts: &[AccountRecord], config: &AppConfig) -> (Vec<MobileGroup>, Vec<usize>) {
+    if !config.group_cliproxyapi_accounts { return (Vec::new(), Vec::new()); }
+    let (rows, _, _) = crate::ui_model::dashboard_model(accounts, config);
+    let visible_ids = rows.iter().map(|r| r.id.to_string()).collect::<std::collections::HashSet<_>>();
+    let mut hidden = accounts.iter().enumerate().filter(|(_, r)| r.enabled && !crate::cliproxyapi::is_provider(&r.provider_id) && !visible_ids.contains(&r.id))
+        .map(|(key, _)| key).collect::<Vec<_>>();
+    let pool = |label: &str, summary: &str, segments: &slint::ModelRc<crate::UsageSegmentView>| MobileGroupPool {
+        label: label.into(), summary: summary.into(), segments: segments.iter().map(|s| MobileGroupSegment {
+            label: s.label.into(), remaining: s.remaining, color: format!("#{:02x}{:02x}{:02x}", s.color.red(), s.color.green(), s.color.blue()), known: s.known,
+        }).collect(),
+    };
+    let groups = rows.iter().filter(|r| r.is_group).filter_map(|row| {
+        let members = accounts.iter().enumerate().filter(|(_, r)| r.enabled && crate::cliproxyapi::is_provider(&r.provider_id) && crate::cliproxyapi::group_id(&r.home) == row.id.as_str()).collect::<Vec<_>>();
+        let key = members.first()?.0;
+        let unique = crate::ui_model::unique_proxy_members(&members.iter().map(|(_, record)| *record).collect::<Vec<_>>());
+        let member_keys = unique.iter().filter_map(|r| members.iter().find(|(_, member)| member.id == r.id).map(|(key, _)| *key)).collect::<Vec<_>>();
+        hidden.extend(members.iter().filter(|(key, _)| !member_keys.contains(key)).map(|(key, _)| *key));
+        let mut pools = Vec::new();
+        if row.has_usage { pools.push(pool(&row.long_label, &row.long_percent_text, &row.long_segments)); }
+        if row.has_short_limit { pools.push(pool(&row.short_label, &row.short_percent_text, &row.short_segments)); }
+        pools.extend(row.detail_limits.iter().map(|limit| pool(&limit.label, &limit.percent_text, &limit.segments)));
+        Some(MobileGroup { key, member_keys, account_count: row.email.to_string(), expanded: row.expanded,
+            error: row.has_error.then(|| row.error_text.into()), pools })
+    }).collect();
+    (groups, hidden)
 }
 
 fn authorized(
@@ -949,6 +1023,37 @@ mod tests {
     }
 
     #[test]
+    fn phone_groups_share_desktop_alias_selection_without_exposing_local_ids() {
+        let make = |index: usize, owner: &str| AccountRecord {
+            id: format!("source-{index}"), home: PathBuf::from(format!("/fixture/proxy/account-{index}.json")),
+            provider_id: "cliproxyapi:codex".into(), display_name: format!("Private account {index}"), color_name: "cyan".into(),
+            enabled: true, pin_short: false, expanded: false, name_revealed: false, email_revealed: false,
+            confirm_credit_id: String::new(), last_error: None,
+            snapshot: Some(UsageSnapshot { quota_identity: Some(owner.into()), email: None, plan_type: None, bucket_name: None,
+                windows: vec![crate::domain::RateWindow { pool_id: Some("private-bucket-id".into()), label: Some("Weekly".into()), used_percent: 20.0, duration_mins: Some(10_080), resets_at: None }],
+                reset_available_count: 0, reset_credits: Vec::new(), fetched_at: None }),
+        };
+        let mut first = make(1, "owner-a");
+        first.last_error = Some("Expired".into());
+        let other = make(2, "owner-b");
+        let alias = make(3, "owner-a");
+        let mut native = first.clone();
+        native.id = "native".into(); native.provider_id = "openai".into(); native.last_error = None;
+        let accounts = vec![native, first, other, alias];
+        let config = AppConfig { group_cliproxyapi_accounts: true, blur_names: true, ..AppConfig::default() };
+        let (groups, hidden) = super::mobile_groups(&accounts, &config);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].key, 1);
+        assert_eq!(groups[0].member_keys, vec![3, 2]);
+        assert_eq!(hidden, vec![0, 1]);
+        assert_eq!(groups[0].pools[0].summary, "2/2");
+        let serialized = serde_json::to_string(&groups).unwrap();
+        assert!(!serialized.contains("/fixture") && !serialized.contains("owner-a") && !serialized.contains("Private account"));
+        let serialized = serde_json::to_string(&mobile_account(3, accounts[3].clone(), true)).unwrap();
+        assert!(!serialized.contains("private-bucket-id") && !serialized.contains("owner-a"));
+    }
+
+    #[test]
     fn phone_accounts_include_the_authoritative_display_plan() {
         let account = mobile_account(
             0,
@@ -965,6 +1070,7 @@ mod tests {
                 email_revealed: false,
                 confirm_credit_id: String::new(),
                 snapshot: Some(UsageSnapshot {
+                    quota_identity: None,
                     email: Some("test@example.com".into()),
                     plan_type: Some("free".into()),
                     bucket_name: None,
@@ -997,14 +1103,15 @@ mod tests {
             email_revealed: false,
             confirm_credit_id: String::new(),
             snapshot: Some(UsageSnapshot {
+                quota_identity: None,
                 email: Some("test@example.com".into()),
                 plan_type: Some("Google AI Pro".into()),
                 bucket_name: Some("Antigravity".into()),
                 windows: vec![
-                    crate::domain::RateWindow { label: Some("5-hour".into()), used_percent: 10.0, duration_mins: Some(300), resets_at: None },
-                    crate::domain::RateWindow { label: Some("Claude/GPT 5-hour".into()), used_percent: 0.0, duration_mins: Some(300), resets_at: None },
-                    crate::domain::RateWindow { label: Some("Claude/GPT weekly".into()), used_percent: 0.0, duration_mins: Some(10_080), resets_at: None },
-                    crate::domain::RateWindow { label: Some("Weekly".into()), used_percent: 25.0, duration_mins: Some(10_080), resets_at: None },
+                    crate::domain::RateWindow { pool_id: None, label: Some("5-hour".into()), used_percent: 10.0, duration_mins: Some(300), resets_at: None },
+                    crate::domain::RateWindow { pool_id: None, label: Some("Claude/GPT 5-hour".into()), used_percent: 0.0, duration_mins: Some(300), resets_at: None },
+                    crate::domain::RateWindow { pool_id: None, label: Some("Claude/GPT weekly".into()), used_percent: 0.0, duration_mins: Some(10_080), resets_at: None },
+                    crate::domain::RateWindow { pool_id: None, label: Some("Weekly".into()), used_percent: 25.0, duration_mins: Some(10_080), resets_at: None },
                 ],
                 reset_available_count: 0,
                 reset_credits: Vec::new(),
@@ -1016,7 +1123,7 @@ mod tests {
         assert_eq!(mobile_account(0, record.clone(), true).windows.len(), 4);
         let filtered = mobile_account(0, record, false);
         assert_eq!(filtered.windows.len(), 2);
-        assert!(filtered.windows.iter().all(|w| !crate::antigravity::is_third_party_window(w)));
+        assert!(filtered.windows.iter().all(|w| w.label.as_deref().is_none_or(|l| !l.starts_with("Claude/GPT"))));
     }
 
     #[test]
@@ -1146,6 +1253,7 @@ mod tests {
             email_revealed: false,
             confirm_credit_id: String::new(),
             snapshot: Some(UsageSnapshot {
+                quota_identity: None,
                 email: Some("test@example.com".into()),
                 plan_type: Some("plus".into()),
                 bucket_name: None,

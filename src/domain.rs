@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RateWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_id: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     pub used_percent: f32,
@@ -21,6 +23,8 @@ pub struct ResetCredit {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_identity: Option<String>,
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_type: Option<String>,

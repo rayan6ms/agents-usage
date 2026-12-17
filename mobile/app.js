@@ -285,9 +285,32 @@ function accountHtml(account, accountCount) {
   </article>`;
 }
 
+function groupHtml(group, accountCount) {
+  const expanded = expandedOverrides.has(`group-${group.key}`) ? expandedOverrides.get(`group-${group.key}`) : group.expanded;
+  const poolHtml = pool => {
+    const segments = pool.segments.map(segment => {
+      const color = latestState.usage_bar_color_mode === "custom" ? colorValue(latestState.usage_bar_custom_color)
+        : latestState.usage_bar_color_mode === "remaining" ? `hsl(${120 * Math.max(0, Math.min(1, segment.remaining))} 78% 52%)` : colorValue(segment.color);
+      return `<span class="bar-segment${segment.known ? "" : " unknown"}" role="img" aria-label="${escapeHtml(segment.label)}">${segment.known ? `<span style="width:${Math.max(0, Math.min(1, segment.remaining)) * 100}%;background:${color}"></span>` : ""}</span>`;
+    }).join("");
+    return `<div class="limit"><span class="limit-label">${escapeHtml(pool.label)}</span><span class="bar grouped" role="img" aria-label="${escapeHtml(pool.summary)} accounts with remaining quota">${segments}</span><span class="percent">${escapeHtml(pool.summary)}</span></div>`;
+  };
+  const pools = (expanded ? group.pools : group.pools.slice(0, 1)).map(poolHtml).join("");
+  const warning = group.error ? `<span class="warning-icon" role="img" aria-label="${escapeHtml(group.error)}"></span>` : "";
+  const header = `<article class="account" data-group="${group.key}"><div class="account-head"><span class="provider-wrap"><svg class="provider-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4h6v6H4z M14 14h6v6h-6z M7 10v7h7 M10 7h7v7"/></svg></span><span class="identity-button">CLIProxyAPI</span>${warning}<span class="email-button">${escapeHtml(group.account_count)}</span><button class="details-button" type="button" data-action="group-details" aria-label="${expanded ? "Hide" : "Show"} CLIProxyAPI account details" aria-expanded="${expanded}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button></div>${pools || '<div class="checking">Quota unavailable · expand for account details</div>'}${group.error ? `<div class="error">${escapeHtml(group.error)}</div>` : ""}</article>`;
+  return header + (expanded ? group.member_keys.map(key => latestState.accounts.find(a => a.key === key)).filter(Boolean).map(a => accountHtml(a, accountCount)).join("") : "");
+}
+
 function render() {
   if (!latestState) return;
-  accountsNode.innerHTML = latestState.accounts.length ? latestState.accounts.map(account => accountHtml(account, latestState.accounts.length)).join("") : '<div class="empty">No tracked agent accounts were found.</div>';
+  const groups = Array.isArray(latestState.groups) ? latestState.groups : [];
+  const groupedKeys = new Set(groups.flatMap(group => group.member_keys));
+  const hiddenKeys = new Set(latestState.hidden_account_keys || []);
+  accountsNode.innerHTML = latestState.accounts.length ? latestState.accounts.map(account => {
+    const group = groups.find(g => g.key === account.key);
+    if (group) return groupHtml(group, latestState.accounts.length);
+    return groupedKeys.has(account.key) || hiddenKeys.has(account.key) ? "" : accountHtml(account, latestState.accounts.length);
+  }).join("") : '<div class="empty">No tracked agent accounts were found.</div>';
   const busy = latestState.refreshing || locallyRefreshing;
   refreshButton.classList.toggle("busy", busy);
   refreshButton.disabled = busy;
@@ -399,6 +422,14 @@ accountsNode.addEventListener("click", event => {
   const button = event.target.closest("button[data-action]");
   const accountNode = event.target.closest(".account");
   if (!button || !accountNode || !latestState) return;
+  if (button.dataset.action === "group-details") {
+    const group = latestState.groups?.find(item => item.key === Number(accountNode.dataset.group));
+    if (!group) return;
+    const key = `group-${group.key}`;
+    expandedOverrides.set(key, !(expandedOverrides.has(key) ? expandedOverrides.get(key) : group.expanded));
+    render();
+    return;
+  }
   const key = Number(accountNode.dataset.key);
   const account = latestState.accounts.find(item => item.key === key);
   if (!account) return;

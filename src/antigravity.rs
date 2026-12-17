@@ -307,6 +307,7 @@ impl SavedQuota {
 
     pub fn snapshot(&self) -> UsageSnapshot {
         UsageSnapshot {
+            quota_identity: None,
             email: self.email.clone(),
             plan_type: self.plan.clone(),
             bucket_name: Some("Antigravity".into()),
@@ -316,6 +317,7 @@ impl SavedQuota {
                 .filter_map(|window| {
                     let (label, duration_mins, _) = window_kind(&window.id)?;
                     Some(RateWindow {
+                        pool_id: None,
                         label: Some(label.into()),
                         used_percent: (1.0 - window.remaining) * 100.0,
                         duration_mins: Some(duration_mins),

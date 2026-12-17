@@ -51,14 +51,17 @@ fn settings_grows_from_one_account_and_back_restores_dashboard() {
         pin_short: false, expanded: false, name_revealed: false, email_revealed: false,
         confirm_credit_id: String::new(), last_error: None,
         snapshot: Some(UsageSnapshot {
+            quota_identity: None,
             email: Some("personal@example.com".into()), plan_type: Some("plus".into()),
             bucket_name: None,
             windows: vec![
                 crate::domain::RateWindow {
+                    pool_id: None,
                     label: Some("Weekly".into()), used_percent: 25.0, duration_mins: Some(10_080),
                     resets_at: Some(now + 2 * 24 * 60 * 60 + 23 * 60 * 60),
                 },
                 crate::domain::RateWindow {
+                    pool_id: None,
                     label: Some("5-hour".into()), used_percent: 55.0, duration_mins: Some(300),
                     resets_at: Some(now + 4 * 60 * 60 + 25 * 60),
                 },

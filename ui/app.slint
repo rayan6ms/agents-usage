@@ -6,6 +6,13 @@ export struct ResetCreditView {
     expiry: string,
 }
 
+export struct UsageSegmentView {
+    label: string,
+    remaining: float,
+    color: color,
+    known: bool,
+}
+
 export struct LimitView {
     label: string,
     remaining: float,
@@ -13,11 +20,13 @@ export struct LimitView {
     has-reset-time: bool,
     reset-text: string,
     reset-color: color,
+    segments: [UsageSegmentView],
 }
 
 export struct AccountView {
     id: string,
     provider-id: string,
+    is-group: bool,
     display-name: string,
     masked-display-name: string,
     color-name: string,
@@ -40,6 +49,7 @@ export struct AccountView {
     long-label: string,
     long-remaining: float,
     long-percent-text: string,
+    long-segments: [UsageSegmentView],
     has-long-reset-time: bool,
     long-reset-text: string,
     long-reset-color: color,
@@ -47,6 +57,7 @@ export struct AccountView {
     short-label: string,
     short-remaining: float,
     short-percent-text: string,
+    short-segments: [UsageSegmentView],
     has-short-reset-time: bool,
     short-reset-text: string,
     short-reset-color: color,
@@ -324,7 +335,22 @@ component ProviderMark inherits Rectangle {
     height: 24px;
     background: transparent;
 
-    Image {
+    if root.provider-id == "cliproxyapi": Path {
+        x: 1px;
+        y: 2px;
+        width: 20px;
+        height: 20px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: white;
+        stroke-width: 1.8px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M4 4h6v6H4z M14 14h6v6h-6z M7 10v7h7 M10 7h7v7";
+    }
+
+    if root.provider-id != "cliproxyapi": Image {
         x: 1px;
         y: 2px;
         width: 20px;
@@ -397,6 +423,8 @@ component UsageBar inherits Rectangle {
     in property <color> fill-color;
     in property <string> accessible-name;
     in property <string> accessible-value-text;
+    in property <[UsageSegmentView]> segments;
+    in property <string> color-mode: "account";
     height: 6px;
     accessible-role: progress-indicator;
     accessible-label: root.accessible-name;
@@ -408,13 +436,37 @@ component UsageBar inherits Rectangle {
     border-width: 1px;
     border-color: Palette.border;
 
-    Rectangle {
+    if root.segments.length == 0: Rectangle {
         x: 1px;
         y: 1px;
         width: max(0px, (parent.width - 2px) * min(1, max(0, root.remaining)));
         height: parent.height - 2px;
         border-radius: 2px;
         background: root.fill-color;
+    }
+    for segment[index] in root.segments: Rectangle {
+        x: 1px + index * (parent.width - 2px) / root.segments.length;
+        y: 1px;
+        width: max(0px, (parent.width - 2px) / root.segments.length - (index + 1 < root.segments.length ? 1px : 0px));
+        height: parent.height - 2px;
+        background: transparent;
+        accessible-role: progress-indicator;
+        accessible-label: segment.label;
+        accessible-value: segment.known ? round(segment.remaining * 100) + "% remaining" : "Quota unavailable";
+        accessible-value-minimum: 0;
+        accessible-value-maximum: 100;
+        if segment.known: Rectangle {
+            width: parent.width * min(1, max(0, segment.remaining));
+            height: parent.height;
+            background: root.color-mode == "remaining" ? hsv(120 * min(1, max(0, segment.remaining)), 0.78, 0.95)
+                : root.color-mode == "custom" ? root.fill-color : segment.color;
+        }
+        if !segment.known: Rectangle {
+            x: parent.width / 2;
+            width: 1px;
+            height: parent.height;
+            background: Palette.border;
+        }
     }
 }
 
@@ -428,6 +480,8 @@ component LimitLine inherits Rectangle {
     in property <bool> show-reset-text: false;
     in property <bool> show-reset-clock-time: false;
     in property <bool> color-reset-timer: false;
+    in property <[UsageSegmentView]> segments;
+    in property <string> color-mode: "account";
     height: 20px;
     background: transparent;
 
@@ -479,8 +533,10 @@ component LimitLine inherits Rectangle {
                 width: parent.width;
                 remaining: root.remaining;
                 fill-color: root.accent;
+                segments: root.segments;
+                color-mode: root.color-mode;
                 accessible-name: root.label + " remaining usage";
-                accessible-value-text: root.percent-text + " remaining";
+                accessible-value-text: root.percent-text + (root.segments.length > 0 ? " accounts with remaining quota" : " remaining");
             }
         }
         Text {
@@ -790,6 +846,8 @@ component AccountRow inherits Rectangle {
             show-reset-text: (root.account.expanded || root.always-show-reset-counter) && root.account.has-long-reset-time;
             show-reset-clock-time: root.show-reset-clock-time;
             color-reset-timer: root.color-reset-timers;
+            segments: root.account.long-segments;
+            color-mode: root.usage-bar-color-mode;
         }
         if !root.account.has-usage: Text {
             height: 20px;
@@ -819,6 +877,8 @@ component AccountRow inherits Rectangle {
             show-reset-text: (root.account.expanded || root.always-show-reset-counter) && root.account.has-short-reset-time;
             show-reset-clock-time: root.show-reset-clock-time;
             color-reset-timer: root.color-reset-timers;
+            segments: root.account.short-segments;
+            color-mode: root.usage-bar-color-mode;
         }
 
         Rectangle {
@@ -840,6 +900,8 @@ component AccountRow inherits Rectangle {
                     show-reset-text: limit.has-reset-time;
                     show-reset-clock-time: root.show-reset-clock-time;
                     color-reset-timer: root.color-reset-timers;
+                    segments: limit.segments;
+                    color-mode: root.usage-bar-color-mode;
                 }
 
                 if root.account.has-reset-credits: DetailLine {
@@ -1601,6 +1663,9 @@ export component MainWindow inherits Window {
     background: transparent;
 
     in property <[AccountView]> accounts;
+    in property <[AccountView]> dashboard-accounts;
+    in property <bool> has-cliproxyapi-accounts: false;
+    in-out property <bool> group-cliproxyapi-accounts: false;
     in-out property <bool> settings-visible: false;
     in-out property <bool> blur-names: false;
     in-out property <bool> blur-emails: false;
@@ -1659,6 +1724,7 @@ export component MainWindow inherits Window {
     callback color-reset-timers-changed(bool);
     callback show-reset-clock-time-changed(bool);
     callback reset-clock-24-hour-changed(bool);
+    callback group-cliproxyapi-accounts-changed(bool);
     callback usage-bar-color-mode-changed(string);
     callback usage-bar-custom-color-changed(color);
     callback always-show-reset-counter-changed(bool);
@@ -1838,7 +1904,7 @@ export component MainWindow inherits Window {
                     width: parent.width;
                     padding-bottom: 6px;
                     spacing: 0px;
-                    for account in root.accounts: AccountRow {
+                    for account in root.dashboard-accounts: AccountRow {
                         account: account;
                         blur-names: root.blur-names;
                         blur-emails: root.blur-emails;
@@ -1957,6 +2023,12 @@ export component MainWindow inherits Window {
                             subtitle: "Show available reset credits in account details";
                             checked: root.show-banked-resets;
                             changed(value) => { root.show-banked-resets-changed(value); }
+                        }
+                        if root.has-cliproxyapi-accounts: SettingRow {
+                            title: "Group CLIProxyAPI accounts";
+                            subtitle: "One item with up to 6 bar segments; expand to see all accounts";
+                            checked: root.group-cliproxyapi-accounts;
+                            changed(value) => { root.group-cliproxyapi-accounts-changed(value); }
                         }
                         SettingRow {
                             title: "Show plan badges";

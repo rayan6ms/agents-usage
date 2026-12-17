@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::domain::{AccountRecord, RateWindow};
-use crate::{AccountView, LimitView, ResetCreditView};
+use crate::{AccountView, LimitView, ResetCreditView, UsageSegmentView};
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::collections::HashMap;
@@ -120,7 +120,8 @@ pub fn account_view(
 
     AccountView {
         id: record.id.clone().into(),
-        provider_id: record.provider_id.clone().into(),
+        provider_id: crate::cliproxyapi::native_provider(&record.provider_id).into(),
+        is_group: false,
         display_name: record.display_name.clone().into(),
         masked_display_name: mask_account_name(&record.display_name).into(),
         color_name: record.color_name.clone().into(),
@@ -143,6 +144,7 @@ pub fn account_view(
         long_label: long_label.into(),
         long_remaining: long.map(remaining_fraction).unwrap_or(0.0),
         long_percent_text: long.map(percent_text).unwrap_or_default().into(),
+        long_segments: ModelRc::default(),
         has_long_reset_time: has_long_reset,
         long_reset_text: long
             .and_then(|window| window.resets_at)
@@ -154,6 +156,7 @@ pub fn account_view(
         short_label: short_label.into(),
         short_remaining: short.map(remaining_fraction).unwrap_or(0.0),
         short_percent_text: short.map(percent_text).unwrap_or_default().into(),
+        short_segments: ModelRc::default(),
         has_short_reset_time: has_short_reset,
         short_reset_text: short
             .and_then(|window| window.resets_at)
@@ -171,6 +174,7 @@ pub fn account_view(
                     has_reset_time: window.resets_at.is_some(),
                     reset_text: window.resets_at.map(|value| format_reset_text(value, now, config)).unwrap_or_default().into(),
                     reset_color: reset_timer_color(window, now),
+                    segments: ModelRc::default(),
                 })
                 .collect::<Vec<_>>(),
         )).into(),
@@ -251,7 +255,8 @@ pub fn model(
 ) -> (ModelRc<AccountView>, usize) {
     let mut enabled_provider_counts = HashMap::<&str, usize>::new();
     for record in records.iter().filter(|record| record.enabled) {
-        *enabled_provider_counts.entry(record.provider_id.as_str()).or_default() += 1;
+        let provider = crate::cliproxyapi::native_provider(&record.provider_id);
+        *enabled_provider_counts.entry(provider).or_default() += 1;
     }
     let enabled_count = enabled_provider_counts.values().sum();
     let last_enabled_index = records.iter().rposition(|record| record.enabled);
@@ -266,12 +271,146 @@ pub fn model(
                 config,
                 show_separator,
             );
+            let provider = crate::cliproxyapi::native_provider(&record.provider_id);
             row.show_accent = record.enabled && enabled_provider_counts
-                .get(record.provider_id.as_str()).is_some_and(|&count| count > 1);
+                .get(provider).is_some_and(|&count| count > 1);
             row
         })
         .collect::<Vec<_>>();
     (Rc::new(VecModel::from(rows)).into(), enabled_count)
+}
+
+/// Build dashboard rows independently from Settings, which always keeps the
+/// real accounts, their order, names, colors, and enabled states intact.
+pub fn dashboard_model(records: &[AccountRecord], config: &AppConfig) -> (ModelRc<AccountView>, usize, f32) {
+    if !config.group_cliproxyapi_accounts {
+        let (rows, count) = model(records, config);
+        return (rows, count, panel_height(records, config));
+    }
+    let enabled = records.iter().filter(|r| r.enabled).collect::<Vec<_>>();
+    let mut groups = Vec::<(String, Vec<&AccountRecord>)>::new();
+    for record in &enabled {
+        if !crate::cliproxyapi::is_provider(&record.provider_id) { continue; }
+        let id = crate::cliproxyapi::group_id(&record.home);
+        if let Some((_, members)) = groups.iter_mut().find(|(key, _)| *key == id) { members.push(record); }
+        else { groups.push((id, vec![record])); }
+    }
+    // A repeated credential does not create more quota. Never deduplicate by
+    // email, and leave all original records available in Settings.
+    let identities = enabled.iter().map(|r| (r.id.as_str(), r.snapshot.as_ref().and_then(|s| s.quota_identity.clone()))).collect::<HashMap<_, _>>();
+    let proxy_identities = enabled.iter().filter(|r| crate::cliproxyapi::is_provider(&r.provider_id))
+        .filter_map(|r| identities.get(r.id.as_str()).and_then(Option::as_ref)).collect::<std::collections::HashSet<_>>();
+    let mut emitted = std::collections::HashSet::new();
+    let mut views = Vec::new();
+    for record in &enabled {
+        if !crate::cliproxyapi::is_provider(&record.provider_id) {
+            if identities.get(record.id.as_str()).and_then(Option::as_ref).is_some_and(|key| proxy_identities.contains(key)) { continue; }
+            views.push(account_view(record, enabled.len(), config, false));
+            continue;
+        }
+        let id = crate::cliproxyapi::group_id(&record.home);
+        if !emitted.insert(id.clone()) { continue; }
+        let members = &groups.iter().find(|(key, _)| *key == id).expect("collected group").1;
+        let unique = unique_proxy_members(members);
+        let expanded = config.expanded_cliproxyapi_groups.contains(&id);
+        views.push(group_view(&id, &unique, config, expanded));
+        if expanded { views.extend(unique.iter().map(|member| account_view(member, enabled.len(), config, false))); }
+    }
+    let mut visible_provider_counts = HashMap::<String, usize>::new();
+    for row in &views {
+        if !row.is_group {
+            *visible_provider_counts.entry(row.provider_id.to_string()).or_default() += 1;
+        }
+    }
+    let count = views.len();
+    for (index, row) in views.iter_mut().enumerate() {
+        row.show_separator = index + 1 < count;
+        if !row.is_group {
+            row.show_accent = visible_provider_counts
+                .get(row.provider_id.as_str())
+                .is_some_and(|&n| n > 1);
+        }
+    }
+    let height = if count == 0 { PANEL_HEADER_HEIGHT + EMPTY_CONTENT_HEIGHT }
+        else { (PANEL_HEADER_HEIGHT + views.iter().map(|row| row.row_height_px).sum::<f32>() + PANEL_BOTTOM_PADDING).min(PANEL_MAX_HEIGHT) };
+    (Rc::new(VecModel::from(views)).into(), count, height)
+}
+
+pub(crate) fn unique_proxy_members<'a>(members: &[&'a AccountRecord]) -> Vec<&'a AccountRecord> {
+    let mut unique = Vec::<&AccountRecord>::new();
+    let mut positions = HashMap::<String, usize>::new();
+    for &member in members {
+        let key = member.snapshot.as_ref().and_then(|s| s.quota_identity.clone()).unwrap_or_else(|| member.id.clone());
+        if let Some(&index) = positions.get(&key) {
+            if unique[index].last_error.is_some() && member.last_error.is_none() { unique[index] = member; }
+        } else { positions.insert(key, unique.len()); unique.push(member); }
+    }
+    unique
+}
+
+fn group_view(id: &str, members: &[&AccountRecord], config: &AppConfig, expanded: bool) -> AccountView {
+    use crate::cliproxyapi::{MAX_SEGMENTS, provider_name};
+    use std::collections::BTreeMap;
+    let now = chrono::Utc::now().timestamp();
+    type PoolKey = (String, std::cmp::Reverse<u64>, String);
+    type PoolEntries<'a> = (String, Vec<(&'a AccountRecord, &'a RateWindow)>);
+    let mut pools = BTreeMap::<PoolKey, PoolEntries<'_>>::new();
+    for record in members {
+        if let Some(snapshot) = &record.snapshot {
+            for window in &snapshot.windows {
+                let label = window_label(window, snapshot.bucket_name.as_deref(), true);
+                let key = (record.provider_id.clone(), std::cmp::Reverse(window.duration_mins.unwrap_or(0)), window.pool_id.clone().unwrap_or_else(|| label.clone()));
+                let (_, entries) = pools.entry(key).or_insert_with(|| (label, Vec::new()));
+                if !entries.iter().any(|(account, _)| account.id == record.id) { entries.push((record, window)); }
+            }
+        }
+    }
+    let mut limits = Vec::new();
+    let mut pools = pools.into_iter().collect::<Vec<_>>();
+    pools.sort_by_key(|((provider, _, _), _)| members.iter().position(|record| &record.provider_id == provider).unwrap_or(usize::MAX));
+    for ((provider, _, _), (period, entries)) in pools {
+        let accounts = members.iter().filter(|r| r.provider_id == provider).collect::<Vec<_>>();
+        let mut ready = 0;
+        let mut segments = Vec::new();
+        for record in &accounts {
+            let window = entries.iter().find(|(account, _)| account.id == record.id).map(|(_, window)| *window);
+            let known = record.last_error.is_none() && window.is_some_and(|window| window.used_percent.is_finite());
+            let remaining = window.map(remaining_fraction).unwrap_or(0.0);
+            if known && remaining > 0.0 { ready += 1; }
+            let name = if config.blur_names { mask_account_name(&record.display_name) } else { record.display_name.clone() };
+            let state = if known { format!("{} remaining", window.map(percent_text).unwrap_or_default()) } else { "Quota unavailable".into() };
+            let reset = window.and_then(|w| w.resets_at).map(|time| format!(" · {}", format_reset_text(time, now, config))).unwrap_or_default();
+            segments.push(UsageSegmentView { label: format!("{name} · {period}: {state}{reset}").into(), remaining,
+                color: visible_usage_color(color_from_name(&record.color_name)), known });
+        }
+        if segments.len() > MAX_SEGMENTS {
+            let hidden = segments.len() - (MAX_SEGMENTS - 1);
+            segments.truncate(MAX_SEGMENTS - 1);
+            segments.push(UsageSegmentView { label: format!("{hidden} more accounts · expand CLIProxyAPI to see every account").into(), known: false, ..Default::default() });
+        }
+        limits.push(LimitView { label: format!("{} {period}", provider_name(&provider)).into(), percent_text: format!("{ready}/{}", accounts.len()).into(),
+            segments: Rc::new(VecModel::from(segments)).into(), ..Default::default() });
+    }
+    let mut view = account_view(members[0], members.len(), config, false);
+    view.id = id.into(); view.provider_id = "cliproxyapi".into(); view.is_group = true;
+    view.display_name = "CLIProxyAPI".into(); view.masked_display_name = view.display_name.clone();
+    view.email = format!("{} accounts", members.len()).into(); view.masked_email = view.email.clone();
+    view.has_plan = false; view.show_accent = false; view.expanded = expanded;
+    view.has_reset_credits = false; view.reset_credits = ModelRc::default();
+    view.has_long_reset_time = false; view.has_short_reset_time = false; view.has_hidden_details = true;
+    view.has_usage = !limits.is_empty();
+    let errors = members.iter().filter(|r| r.last_error.is_some()).count();
+    view.has_error = errors > 0;
+    view.error_text = if errors == 0 { "Checking CLIProxyAPI usage…".into() }
+        else { format!("{errors} account{} need{} attention · expand for details", if errors == 1 { "" } else { "s" }, if errors == 1 { "s" } else { "" }).into() };
+    if let Some(first) = limits.first() { view.long_label = first.label.clone(); view.long_percent_text = first.percent_text.clone(); view.long_segments = first.segments.clone(); }
+    view.has_short_limit = limits.len() > 1;
+    if let Some(second) = limits.get(1) { view.short_label = second.label.clone(); view.short_percent_text = second.percent_text.clone(); view.short_segments = second.segments.clone(); }
+    view.detail_height_px = limits.len().saturating_sub(2) as f32 * 20.0;
+    view.row_height_px = 56.0 + if view.has_error && view.has_usage { 18.0 } else { 0.0 }
+        + if expanded { if view.has_short_limit { 20.0 + view.detail_height_px } else { 0.0 } } else { 0.0 };
+    view.detail_limits = Rc::new(VecModel::from(limits.into_iter().skip(2).collect::<Vec<_>>())).into();
+    view
 }
 
 fn detail_target_height(limit_rows: usize, has_reset_count: bool, reset_rows: usize) -> f32 {
@@ -666,6 +805,7 @@ mod tests {
     #[test]
     fn reset_timer_moves_from_red_toward_green() {
         let weekly_far = RateWindow {
+            pool_id: None,
             label: Some("Weekly".into()),
             used_percent: 0.0,
             duration_mins: Some(10_080),
@@ -673,6 +813,7 @@ mod tests {
         };
         let weekly_near = RateWindow { resets_at: Some(12 * 60 * 60), ..weekly_far.clone() };
         let short_far = RateWindow {
+            pool_id: None,
             label: Some("5-hour".into()),
             used_percent: 0.0,
             duration_mins: Some(300),
@@ -745,6 +886,7 @@ mod tests {
             email_revealed: false,
             confirm_credit_id: String::new(),
             snapshot: Some(UsageSnapshot {
+                quota_identity: None,
                 email: None,
                 plan_type: Some("free".into()),
                 bucket_name: None,
@@ -790,14 +932,15 @@ mod tests {
             email_revealed: false,
             confirm_credit_id: String::new(),
             snapshot: Some(UsageSnapshot {
+                quota_identity: None,
                 email: Some("user@example.com".into()),
                 plan_type: Some("Google AI Pro".into()),
                 bucket_name: Some("Antigravity".into()),
                 windows: vec![
-                    RateWindow { label: Some("5-hour".into()), used_percent: 20.0, duration_mins: Some(300), resets_at: None },
-                    RateWindow { label: Some("Claude/GPT 5-hour".into()), used_percent: 0.0, duration_mins: Some(300), resets_at: None },
-                    RateWindow { label: Some("Claude/GPT weekly".into()), used_percent: 0.0, duration_mins: Some(10_080), resets_at: None },
-                    RateWindow { label: Some("Weekly".into()), used_percent: 10.0, duration_mins: Some(10_080), resets_at: None },
+                    RateWindow { pool_id: None, label: Some("5-hour".into()), used_percent: 20.0, duration_mins: Some(300), resets_at: None },
+                    RateWindow { pool_id: None, label: Some("Claude/GPT 5-hour".into()), used_percent: 0.0, duration_mins: Some(300), resets_at: None },
+                    RateWindow { pool_id: None, label: Some("Claude/GPT weekly".into()), used_percent: 0.0, duration_mins: Some(10_080), resets_at: None },
+                    RateWindow { pool_id: None, label: Some("Weekly".into()), used_percent: 10.0, duration_mins: Some(10_080), resets_at: None },
                 ],
                 reset_available_count: 0,
                 reset_credits: Vec::new(),
@@ -902,18 +1045,112 @@ mod tests {
     #[test]
     fn model_buckets_surface_the_most_constrained_quota() {
         let comfortable = RateWindow {
+            pool_id: None,
             label: Some("Gemini Flash".into()),
             used_percent: 20.0,
             duration_mins: None,
             resets_at: None,
         };
         let constrained = RateWindow {
+            pool_id: None,
             label: Some("Gemini Pro".into()),
             used_percent: 85.0,
             duration_mins: None,
             resets_at: None,
         };
         assert_eq!(primary_window_index(&[&comfortable, &constrained]), Some(1));
+    }
+
+    pub(super) fn proxy_fixture(index: usize, provider: &str) -> AccountRecord {
+        AccountRecord {
+            id: format!("proxy-{provider}-{index}"), home: format!("/fixture/agents-usage-proxy/account-{index}.json").into(),
+            provider_id: format!("cliproxyapi:{provider}"), display_name: format!("Account {index}"),
+            color_name: ACCOUNT_COLORS[index % ACCOUNT_COLORS.len()].into(), enabled: true,
+            pin_short: false, expanded: false, name_revealed: false, email_revealed: false,
+            confirm_credit_id: String::new(), last_error: None,
+            snapshot: Some(UsageSnapshot { quota_identity: Some(format!("{provider}:account-{index}")), email: Some(format!("fixture-{index}@example.com")),
+                plan_type: None, bucket_name: None, reset_available_count: 0, reset_credits: Vec::new(), fetched_at: None, windows: vec![
+                    RateWindow { pool_id: Some("weekly".into()), label: Some("Weekly".into()), used_percent: 25.0, duration_mins: Some(10_080), resets_at: Some(1_900_000_000) },
+                    RateWindow { pool_id: Some("session".into()), label: Some("5-hour".into()), used_percent: 75.0, duration_mins: Some(300), resets_at: Some(1_900_000_000) },
+                ] }),
+        }
+    }
+
+    #[test]
+    fn proxy_grouping_preserves_settings_and_expands_into_existing_account_rows() {
+        let records = vec![proxy_fixture(0, "codex"), proxy_fixture(1, "codex")];
+        let mut config = AppConfig { group_cliproxyapi_accounts: true, ..AppConfig::default() };
+        let original = config.clone();
+        let (rows, count, height) = super::dashboard_model(&records, &config);
+        assert_eq!(count, 1);
+        let group = rows.row_data(0).unwrap();
+        assert!(group.is_group && group.has_hidden_details && !group.expanded);
+        assert_eq!(group.long_label.as_str(), "Codex Weekly");
+        assert_eq!(group.long_percent_text.as_str(), "2/2");
+        assert_eq!(group.long_segments.row_count(), 2);
+        assert_eq!(group.long_segments.row_data(0).unwrap().remaining, 0.75);
+        assert_eq!(height, super::PANEL_HEADER_HEIGHT + 56.0 + super::PANEL_BOTTOM_PADDING);
+        assert_eq!(model(&records, &config).0.row_count(), 2, "Settings keeps both real accounts");
+        assert_eq!(config, original);
+        config.expanded_cliproxyapi_groups.push(group.id.to_string());
+        let (expanded, count, _) = super::dashboard_model(&records, &config);
+        assert_eq!(count, 3);
+        assert!(expanded.row_data(0).unwrap().expanded);
+        assert_eq!(expanded.row_data(1).unwrap().id.as_str(), records[0].id);
+        assert_eq!(expanded.row_data(2).unwrap().id.as_str(), records[1].id);
+        assert!(!expanded.row_data(2).unwrap().show_separator);
+        config.group_cliproxyapi_accounts = false;
+        assert_eq!(super::dashboard_model(&records, &config).1, 2);
+    }
+
+    #[test]
+    fn proxy_segments_are_bounded_keep_unknowns_and_separate_provider_pools() {
+        let mut records = (0..8).map(|i| proxy_fixture(i, "codex")).collect::<Vec<_>>();
+        records[3].last_error = Some("Offline".into());
+        records.push(proxy_fixture(8, "claude"));
+        let mut config = AppConfig { group_cliproxyapi_accounts: true, blur_names: true, ..AppConfig::default() };
+        let (rows, _, _) = super::dashboard_model(&records, &config);
+        let group = rows.row_data(0).unwrap();
+        assert_eq!(group.long_segments.row_count(), crate::cliproxyapi::MAX_SEGMENTS);
+        assert_eq!(group.long_percent_text.as_str(), "7/8");
+        assert!(!group.long_segments.row_data(3).unwrap().known);
+        assert!(!group.long_segments.row_data(0).unwrap().label.contains("Account 0"));
+        assert!(group.long_segments.row_data(5).unwrap().label.contains("3 more accounts"));
+        assert_eq!(group.detail_limits.row_count(), 2, "Claude windows remain distinct");
+        config.expanded_cliproxyapi_groups.push(group.id.to_string());
+        let (expanded, count, _) = super::dashboard_model(&records, &config);
+        assert_eq!(count, 10, "expansion includes every account beyond the segment cap");
+        assert_eq!(expanded.row_count(), count);
+    }
+
+    #[test]
+    fn proxy_duplicate_quota_owners_do_not_hide_settings_or_inflate_capacity() {
+        let first = proxy_fixture(0, "codex");
+        let mut alias = proxy_fixture(1, "codex");
+        alias.snapshot.as_mut().unwrap().quota_identity = first.snapshot.as_ref().unwrap().quota_identity.clone();
+        let mut native = first.clone();
+        native.id = "native-codex".into(); native.provider_id = "openai".into(); native.home = "/fixture/native-codex".into();
+        let records = vec![native, first, alias];
+        let config = AppConfig { group_cliproxyapi_accounts: true, ..AppConfig::default() };
+        let (rows, count, _) = super::dashboard_model(&records, &config);
+        assert_eq!(count, 1);
+        assert_eq!(rows.row_data(0).unwrap().long_percent_text.as_str(), "1/1");
+        assert_eq!(rows.row_data(0).unwrap().long_segments.row_count(), 1);
+        assert_eq!(model(&records, &config).0.row_count(), 3);
+    }
+
+    #[test]
+    fn matching_pool_ids_share_one_segment_even_when_model_labels_differ() {
+        let mut record = proxy_fixture(0, "antigravity");
+        let mut alias = record.snapshot.as_ref().unwrap().windows[0].clone();
+        alias.label = Some("Same pool through a different model".into());
+        record.snapshot.as_mut().unwrap().windows.push(alias);
+        let config = AppConfig { group_cliproxyapi_accounts: true, ..AppConfig::default() };
+        let (rows, _, _) = super::dashboard_model(&[record], &config);
+        let group = rows.row_data(0).unwrap();
+        assert_eq!(group.long_segments.row_count(), 1);
+        assert!(group.has_short_limit);
+        assert_eq!(group.detail_limits.row_count(), 0);
     }
 
     #[test]

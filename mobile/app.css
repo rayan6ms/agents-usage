@@ -202,6 +202,10 @@ h1 {
 .reset-timer.colored { color: var(--timer-color); font-weight: 650; }
 .bar { min-width: 28px; flex: 1; height: 6px; overflow: hidden; background: #303238; border: 1px solid #4a4d53; border-radius: 4px; }
 .bar-fill { display: block; width: calc(var(--remaining) * 100%); height: 100%; background: var(--bar-color); border-radius: 3px; transition: width .25s ease; }
+.bar.grouped { display: flex; gap: 1px; }
+.bar-segment { flex: 1; min-width: 0; height: 100%; }
+.bar-segment > span { display: block; height: 100%; }
+.bar-segment.unknown { background: linear-gradient(90deg, transparent 49%, #737782 49%, #737782 51%, transparent 51%); }
 .percent { width: 36px; color: #f3f3f3; font-size: 11.5px; font-weight: 650; text-align: right; }
 
 .error { margin: 2px 0 1px; overflow: hidden; color: #f3f3f39e; font-size: 10px; line-height: 17px; text-overflow: ellipsis; white-space: nowrap; }
