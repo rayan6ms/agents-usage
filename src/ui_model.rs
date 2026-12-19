@@ -409,7 +409,8 @@ fn group_view(id: &str, members: &[&AccountRecord], config: &AppConfig, expanded
     if let Some(second) = limits.get(1) { view.short_label = second.label.clone(); view.short_percent_text = second.percent_text.clone(); view.short_segments = second.segments.clone(); }
     view.detail_height_px = limits.len().saturating_sub(2) as f32 * 20.0;
     view.row_height_px = 56.0 + if view.has_error && view.has_usage { 18.0 } else { 0.0 }
-        + if expanded { if view.has_short_limit { 20.0 + view.detail_height_px } else { 0.0 } } else { 0.0 };
+        + if view.has_short_limit { 20.0 } else { 0.0 }
+        + if expanded { view.detail_height_px } else { 0.0 };
     view.detail_limits = Rc::new(VecModel::from(limits.into_iter().skip(2).collect::<Vec<_>>())).into();
     view
 }
@@ -1087,7 +1088,7 @@ mod tests {
         assert_eq!(group.long_percent_text.as_str(), "2/2");
         assert_eq!(group.long_segments.row_count(), 2);
         assert_eq!(group.long_segments.row_data(0).unwrap().remaining, 0.75);
-        assert_eq!(height, super::PANEL_HEADER_HEIGHT + 56.0 + super::PANEL_BOTTOM_PADDING);
+        assert_eq!(height, super::PANEL_HEADER_HEIGHT + 76.0 + super::PANEL_BOTTOM_PADDING);
         assert_eq!(model(&records, &config).0.row_count(), 2, "Settings keeps both real accounts");
         assert_eq!(config, original);
         config.expanded_cliproxyapi_groups.push(group.id.to_string());

@@ -196,23 +196,39 @@ fn settings_grows_from_one_account_and_back_restores_dashboard() {
     snapshot_at_width(&ui, &window, "dashboard-updating", 2.0, 360.0);
     ui.set_update_state("idle".into());
 
-    let template = records.lock().unwrap()[0].clone();
-    *records.lock().unwrap() = (0..3).map(|i| AccountRecord {
-        id: format!("proxy-{i}"),
-        home: format!("/fixture/proxy/{i}.json").into(),
-        provider_id: "cliproxyapi:codex".into(),
-        display_name: format!("Account {i}"),
-        enabled: i != 0,
-        expanded: false,
-        ..template.clone()
+    // Two disabled native sign-ins share their quota IDs with two active proxy credentials.
+    *records.lock().unwrap() = (0..4).map(|i| {
+        let proxy = i >= 2;
+        let owner = i % 2;
+        let mut account = template.clone();
+        account.id = format!("source-{i}");
+        account.home = format!("/fixture/{}/{owner}.json", if proxy { "proxy" } else { "native" }).into();
+        account.provider_id = if proxy { "cliproxyapi:codex" } else { "openai" }.into();
+        account.display_name = format!("Account {owner}");
+        account.enabled = proxy;
+        account.expanded = false;
+        account.color_name = ["cyan", "orange"][owner].into();
+        account.snapshot.as_mut().unwrap().quota_identity = Some(format!("openai:{owner}"));
+        account
     }).collect();
     config.lock().unwrap().group_cliproxyapi_accounts = true;
     render_ui(&ui, &records, &config, &anchor, None);
-    assert_eq!(ui.get_accounts().row_count(), 3);
-    assert!(ui.get_accounts().row_data(0).unwrap().is_proxy);
+    assert_eq!(ui.get_accounts().row_count(), 4);
     assert_eq!(ui.get_dashboard_accounts().row_count(), 1);
     let group = ui.get_dashboard_accounts().row_data(0).unwrap();
     assert_eq!(group.email.as_str(), "2 accounts");
     assert_eq!(group.long_segments.row_count(), 2);
+    assert_eq!(group.short_segments.row_count(), 2);
     snapshot(&ui, &window, "dashboard-proxy", 1.0);
+
+    config.lock().unwrap().expanded_cliproxyapi_groups.push(group.id.to_string());
+    render_ui(&ui, &records, &config, &anchor, None);
+    let rows = ui.get_dashboard_accounts();
+    assert_eq!(rows.row_count(), 3);
+    for index in 1..=2 {
+        let row = rows.row_data(index).unwrap();
+        assert!(row.is_proxy && !row.is_group && row.enabled);
+        assert_eq!(row.id.as_str(), format!("source-{}", index + 1));
+    }
+    snapshot(&ui, &window, "dashboard-proxy-expanded", 1.0);
 }

@@ -1051,6 +1051,13 @@ mod tests {
         assert!(!serialized.contains("/fixture") && !serialized.contains("owner-a") && !serialized.contains("Private account"));
         let serialized = serde_json::to_string(&mobile_account(3, accounts[3].clone(), true)).unwrap();
         assert!(!serialized.contains("private-bucket-id") && !serialized.contains("owner-a"));
+
+        let mut accounts = accounts;
+        accounts[0].enabled = false;
+        let (groups, hidden) = super::mobile_groups(&accounts, &config);
+        assert_eq!(groups[0].member_keys, vec![3, 2]);
+        assert_eq!(groups[0].pools[0].summary, "2/2");
+        assert_eq!(hidden, vec![1]);
     }
 
     #[test]

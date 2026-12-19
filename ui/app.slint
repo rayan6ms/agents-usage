@@ -732,6 +732,7 @@ component AccountRow inherits Rectangle {
     callback cancel-reset(string);
     callback confirm-reset(string, string);
 
+    in property <bool> group-member: false;
     visible: root.account.enabled;
     height: root.account.enabled ? root.account.row-height-px * 1px : 0px;
     background: transparent;
@@ -746,12 +747,19 @@ component AccountRow inherits Rectangle {
         return root.account.usage-color;
     }
 
+    if root.group-member: Rectangle {
+        x: 20px;
+        width: 2px;
+        height: parent.height;
+        background: Palette.border;
+    }
+
     VerticalLayout {
         width: parent.width;
         height: parent.height - 1px;
         padding-top: 4px;
         padding-bottom: 6px;
-        padding-left: 10px;
+        padding-left: root.group-member ? 32px : 10px;
         padding-right: 10px;
         spacing: 2px;
 
@@ -822,7 +830,8 @@ component AccountRow inherits Rectangle {
                 background: area.has-hover ? Palette.alternate-background : transparent;
                 border-radius: 5px;
                 accessible-role: button;
-                accessible-label: root.account.expanded ? "Hide account details" : "Show account details";
+                accessible-label: root.account.is-group ? (root.account.expanded ? "Hide CLIProxyAPI accounts" : "Show CLIProxyAPI accounts")
+                    : root.account.expanded ? "Hide account details" : "Show account details";
                 accessible-expandable: true;
                 accessible-expanded: root.account.expanded;
                 accessible-action-default => { root.toggle-details(root.account.id); }
@@ -867,7 +876,7 @@ component AccountRow inherits Rectangle {
             overflow: elide;
         }
 
-        if root.account.expanded && root.account.has-short-limit: LimitLine {
+        if (root.account.expanded || root.account.is-group) && root.account.has-short-limit: LimitLine {
             label: root.account.short-label;
             remaining: root.account.short-remaining;
             percent-text: root.account.short-percent-text;
@@ -927,9 +936,9 @@ component AccountRow inherits Rectangle {
     }
 
     Rectangle {
-        x: 10px;
+        x: root.group-member ? 32px : 10px;
         y: parent.height - 1px;
-        width: parent.width - 20px;
+        width: parent.width - self.x - 10px;
         height: root.account.show-separator ? 1px : 0px;
         background: Palette.border;
         opacity: 0.55;
@@ -1353,7 +1362,7 @@ component AccountSettings inherits Rectangle {
                 y: 23px;
                 width: parent.width - 122px;
                 height: 16px;
-                text: (root.account.is-proxy ? "CLIProxyAPI · " : "")
+                text: (root.account.is-proxy ? "CLIProxyAPI · " : root.account.provider-id == "openai" ? "Codex · " : "")
                     + (root.account.email == "" ? root.account.id : root.account.email);
                 color: Palette.foreground;
                 font-size: 9.5px;
@@ -1381,7 +1390,7 @@ component AccountSettings inherits Rectangle {
                 x: parent.width - 42px;
                 y: 7px;
                 width: 38px;
-                label: "Track " + root.account.display-name + " on desktop and phone";
+                label: "Track " + (root.account.is-proxy ? "CLIProxyAPI " : "") + root.account.display-name + " on desktop and phone";
                 checked: root.account.enabled;
                 toggled => { root.enabled-changed(root.account.id, self.checked); }
             }
@@ -1906,6 +1915,7 @@ export component MainWindow inherits Window {
                     padding-bottom: 6px;
                     spacing: 0px;
                     for account in root.dashboard-accounts: AccountRow {
+                        group-member: root.group-cliproxyapi-accounts && account.is-proxy && !account.is-group;
                         account: account;
                         blur-names: root.blur-names;
                         blur-emails: root.blur-emails;

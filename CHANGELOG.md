@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2 — 2026-12-19
+
+- Show the first two quota pools on the collapsed CLIProxyAPI group, including weekly and 5-hour limits for standard Codex accounts.
+- Indent proxy members under the expanded group on desktop and phone. Label native Codex and CLIProxyAPI sources separately in Settings.
+
 ## 0.6.1 — 2026-12-19
 
 - Identify CLIProxyAPI accounts in Settings and clarify how to include them in the grouped dashboard.

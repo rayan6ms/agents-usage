@@ -248,7 +248,7 @@ function creditHtml(account, credit, allowReset, resetBusy) {
   return `<div class="credit${confirming ? " confirming" : ""}"><div class="credit-info"><div class="credit-title">${escapeHtml(credit.title)}</div><div class="credit-expiry">${escapeHtml(expiryText(credit))}</div></div>${actions}</div>`;
 }
 
-function accountHtml(account, accountCount) {
+function accountHtml(account, accountCount, groupMember = false) {
   const windows = sortedWindows(account);
   const shortWindow = windows.length >= 2 ? windows[0] : null;
   const longWindow = windows.at(-1) || null;
@@ -273,7 +273,7 @@ function accountHtml(account, accountCount) {
   const credits = isExpanded && showBankedResets ? account.reset_credits.map(credit => creditHtml(account, credit, allowBankedReset, resetBusy)).join("") : "";
   const error = longWindow && account.error ? `<div class="error">${escapeHtml(account.error)}</div>` : "";
   const showAccent = latestState.accounts.some(other => other.key !== account.key && other.provider_id === account.provider_id);
-  return `<article class="account" data-key="${account.key}" style="--account-color:${colorValue(account.color)}">
+  return `<article class="account${groupMember ? " group-member" : ""}" data-key="${account.key}" style="--account-color:${colorValue(account.color)}">
     <div class="account-head">
       <span class="provider-wrap"><img class="provider-mark" src="${endpoint(`provider-icons/${account.provider_id}`)}" alt="">${showAccent ? '<span class="accent-dot" aria-hidden="true"></span>' : ""}</span>
       <button class="identity-button" data-action="name" type="button">${escapeHtml(shownName)}</button>
@@ -296,10 +296,10 @@ function groupHtml(group, accountCount) {
     }).join("");
     return `<div class="limit"><span class="limit-label">${escapeHtml(pool.label)}</span><span class="bar grouped" role="img" aria-label="${escapeHtml(pool.summary)} accounts with remaining quota">${segments}</span><span class="percent">${escapeHtml(pool.summary)}</span></div>`;
   };
-  const pools = (expanded ? group.pools : group.pools.slice(0, 1)).map(poolHtml).join("");
+  const pools = (expanded ? group.pools : group.pools.slice(0, 2)).map(poolHtml).join("");
   const warning = group.error ? `<span class="warning-icon" role="img" aria-label="${escapeHtml(group.error)}"></span>` : "";
   const header = `<article class="account" data-group="${group.key}"><div class="account-head"><span class="provider-wrap"><svg class="provider-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4h6v6H4z M14 14h6v6h-6z M7 10v7h7 M10 7h7v7"/></svg></span><span class="identity-button">CLIProxyAPI</span>${warning}<span class="email-button">${escapeHtml(group.account_count)}</span><button class="details-button" type="button" data-action="group-details" aria-label="${expanded ? "Hide" : "Show"} CLIProxyAPI account details" aria-expanded="${expanded}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button></div>${pools || '<div class="checking">Quota unavailable · expand for account details</div>'}${group.error ? `<div class="error">${escapeHtml(group.error)}</div>` : ""}</article>`;
-  return header + (expanded ? group.member_keys.map(key => latestState.accounts.find(a => a.key === key)).filter(Boolean).map(a => accountHtml(a, accountCount)).join("") : "");
+  return header + (expanded ? group.member_keys.map(key => latestState.accounts.find(a => a.key === key)).filter(Boolean).map(a => accountHtml(a, accountCount, true)).join("") : "");
 }
 
 function render() {
