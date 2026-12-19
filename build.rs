@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=assets/fonts/NotoSans.ttf");
     slint_build::compile_with_config(
         "ui/app.slint",
         slint_build::CompilerConfiguration::new()

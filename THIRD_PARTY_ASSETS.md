@@ -1,5 +1,6 @@
 # Third-party assets
 
+- Noto Sans 2.015 (variable weight) comes from [The Noto Project](https://github.com/notofonts/latin-greek-cyrillic) via Fedora. See `third_party/NOTO_SANS_OFL.txt`.
 - UI icons derive from Lucide Icons; see `third_party/LUCIDE_LICENSE.txt`.
 - Provider marks derive from Lobe Icons where noted; see `third_party/LOBE_ICONS_LICENSE.txt`.
 

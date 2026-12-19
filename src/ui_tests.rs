@@ -195,4 +195,24 @@ fn settings_grows_from_one_account_and_back_restores_dashboard() {
     ui.set_update_state("updating".into());
     snapshot_at_width(&ui, &window, "dashboard-updating", 2.0, 360.0);
     ui.set_update_state("idle".into());
+
+    let template = records.lock().unwrap()[0].clone();
+    *records.lock().unwrap() = (0..3).map(|i| AccountRecord {
+        id: format!("proxy-{i}"),
+        home: format!("/fixture/proxy/{i}.json").into(),
+        provider_id: "cliproxyapi:codex".into(),
+        display_name: format!("Account {i}"),
+        enabled: i != 0,
+        expanded: false,
+        ..template.clone()
+    }).collect();
+    config.lock().unwrap().group_cliproxyapi_accounts = true;
+    render_ui(&ui, &records, &config, &anchor, None);
+    assert_eq!(ui.get_accounts().row_count(), 3);
+    assert!(ui.get_accounts().row_data(0).unwrap().is_proxy);
+    assert_eq!(ui.get_dashboard_accounts().row_count(), 1);
+    let group = ui.get_dashboard_accounts().row_data(0).unwrap();
+    assert_eq!(group.email.as_str(), "2 accounts");
+    assert_eq!(group.long_segments.row_count(), 2);
+    snapshot(&ui, &window, "dashboard-proxy", 1.0);
 }

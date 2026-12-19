@@ -197,6 +197,10 @@ h1 {
 .details-button[aria-expanded="true"] svg { transform: rotate(180deg); }
 
 .limit { height: 23px; display: flex; align-items: center; gap: 7px; }
+.limit-info { display: flex; min-width: 0; align-items: baseline; }
+.limit-info.timed { flex: 0 1 148px; }
+.limit-info .limit-label { overflow: hidden; text-overflow: ellipsis; }
+.reset-timer { font-variant-numeric: tabular-nums; }
 .limit-label { color: #f3f3f3b3; font-size: 10.5px; white-space: nowrap; }
 .reset-text { color: #f3f3f3b3; font-size: 10.5px; white-space: nowrap; }
 .reset-timer.colored { color: var(--timer-color); font-weight: 650; }

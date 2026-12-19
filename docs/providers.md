@@ -64,5 +64,5 @@ In Agents Usage, **Settings → Antigravity quota → Copy import command** copi
 - **Gemini says sign-in expired or Code Assist is unavailable:** run `gemini`, select Google sign-in, and complete any project or eligibility prompt there.
 - **Cursor is missing or expired:** install Cursor Agent CLI and run `cursor-agent login`, then Refresh.
 - **Grok is missing or expired:** install Grok CLI and complete its login flow. Agents Usage asks the CLI to refresh an expired session once before reporting that login is required.
-- **CLIProxyAPI is missing:** check its local auth directory and use an explicit absolute directory setting if its config lives elsewhere. Press Refresh after changes.
+- **CLIProxyAPI is missing:** in Settings, enable tracking for each account marked **CLIProxyAPI**. Grouping only combines enabled accounts. If no accounts are listed, check the local auth directory and use an explicit absolute directory setting if its config lives elsewhere. Press Refresh after changes.
 - **CLIProxyAPI quota sign-in expired:** let CLIProxyAPI refresh or sign in again, then Refresh in Agents Usage. Native CLI login commands do not manage proxy credentials.

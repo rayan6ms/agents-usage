@@ -3,3 +3,7 @@ rustflags = [
     "-C", "link-arg=-Wl,--icf=all",
     "-C", "link-arg=-Wl,-z,pack-relative-relocs",
 ]
+
+# Use the same variable face for Slint's regular, medium and semibold bitmaps.
+[env]
+SLINT_DEFAULT_FONT = { value = "assets/fonts/NotoSans.ttf", relative = true }

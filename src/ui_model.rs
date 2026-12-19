@@ -122,6 +122,7 @@ pub fn account_view(
         id: record.id.clone().into(),
         provider_id: crate::cliproxyapi::native_provider(&record.provider_id).into(),
         is_group: false,
+        is_proxy: crate::cliproxyapi::is_provider(&record.provider_id),
         display_name: record.display_name.clone().into(),
         masked_display_name: mask_account_name(&record.display_name).into(),
         color_name: record.color_name.clone().into(),
@@ -489,7 +490,7 @@ fn format_countdown(timestamp: i64, now: i64) -> String {
     } else if total_minutes >= 60 {
         let hours = total_minutes / 60;
         let minutes = total_minutes % 60;
-        format!("{hours}h {minutes:02}m")
+        format!("{hours}h{minutes:02}m")
     } else {
         format!("{total_minutes}m")
     }
@@ -504,12 +505,7 @@ fn format_reset_text(timestamp: i64, now: i64, config: &AppConfig) -> String {
 }
 
 fn format_reset_clock<T: TimeZone>(timestamp: i64, now: i64, use_24_hour: bool, zone: &T) -> String {
-    // Use the space formerly occupied by "resets in" and compact redundant
-    // countdown spacing/zero units so the local clock fits cleanly.
-    let countdown = format_countdown(timestamp, now)
-        .replace(' ', "")
-        .replace("h00m", "h")
-        .replace("d0h", "d");
+    let countdown = format_countdown(timestamp, now).replace(' ', "");
     if timestamp <= now { return countdown; }
     let Some(date) = zone.timestamp_opt(timestamp, 0).single() else { return countdown; };
     let clock = if use_24_hour {
@@ -835,7 +831,7 @@ mod tests {
     fn countdown_rounds_up_without_flipping_at_unit_boundaries() {
         assert_eq!(format_countdown(7 * 24 * 60 * 60 - 1, 0), "7d 0h");
         assert_eq!(format_countdown(6 * 24 * 60 * 60 + 23 * 60 * 60, 0), "6d 23h");
-        assert_eq!(format_countdown(5 * 60 * 60 - 1, 0), "5h 00m");
+        assert_eq!(format_countdown(5 * 60 * 60 - 1, 0), "5h00m");
         assert_eq!(format_countdown(1, 0), "1m");
         assert_eq!(format_countdown(0, 0), "0m");
     }
@@ -851,10 +847,12 @@ mod tests {
     fn reset_clocks_use_exact_timestamps_in_the_selected_time_zone() {
         let zone = chrono::FixedOffset::west_opt(3 * 3_600).unwrap();
         let reset = zone.with_ymd_and_hms(2026, 10, 23, 11, 0, 0).unwrap().timestamp();
-        assert_eq!(format_reset_clock(reset, reset - 3_600, false, &zone), "1h (11:00am)");
-        assert_eq!(format_reset_clock(reset, reset - 3_600, true, &zone), "1h (11:00)");
+        assert_eq!(format_reset_clock(reset, reset - 18_000, false, &zone), "5h00m (11:00am)");
+        assert_eq!(format_reset_clock(reset, reset - 86_400, true, &zone), "1d0h (11:00)");
+        assert_eq!(format_reset_clock(reset, reset - 3_600, false, &zone), "1h00m (11:00am)");
+        assert_eq!(format_reset_clock(reset, reset - 3_600, true, &zone), "1h00m (11:00)");
         assert_eq!(format_reset_clock(reset, reset - 1, true, &zone), "1m (11:00)");
-        assert_eq!(format_reset_clock(reset, reset - 3_600, true, &chrono::Utc), "1h (14:00)");
+        assert_eq!(format_reset_clock(reset, reset - 3_600, true, &chrono::Utc), "1h00m (14:00)");
         assert_eq!(format_reset_clock(reset, reset - 6 * 86_400 - 23 * 3_600, false, &zone), "6d23h (11:00am)");
     }
 
@@ -862,7 +860,7 @@ mod tests {
     fn reset_clocks_handle_midnight_noon_and_expired_or_invalid_timestamps() {
         let noon = chrono::Utc.with_ymd_and_hms(2026, 10, 23, 12, 0, 0).unwrap().timestamp();
         let midnight = noon + 12 * 3_600;
-        assert_eq!(format_reset_clock(noon, noon - 3_600, false, &chrono::Utc), "1h (12:00pm)");
+        assert_eq!(format_reset_clock(noon, noon - 3_600, false, &chrono::Utc), "1h00m (12:00pm)");
         assert_eq!(format_reset_clock(midnight, midnight - 600, false, &chrono::Utc), "10m (12:00am)");
         assert_eq!(format_reset_clock(midnight, midnight - 600, true, &chrono::Utc), "10m (00:00)");
         assert_eq!(format_reset_clock(noon, noon, true, &chrono::Utc), "0m");

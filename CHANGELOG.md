@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 — 2026-12-19
+
+- Identify CLIProxyAPI accounts in Settings and clarify how to include them in the grouped dashboard.
+- Bundle variable Noto Sans so packaged builds render the same regular, medium and semibold text as local builds. Match phone reset colors to the desktop palette.
+- Keep minutes in whole-hour countdowns such as `5h00m` and reserve space for reset text so usage bars stay aligned as timers change.
+
 ## 0.6.0 — 2026-12-17
 
 - Add CLIProxyAPI provider discovery and first-party quota reading for local Codex, Claude, and Gemini proxy auth files (`~/.cli-proxy-api`, `config.yaml` `auth-dir`, `additional_cliproxyapi_auth_dirs`, and `AGENTS_USAGE_CLIPROXYAPI_AUTH_DIRS`).
