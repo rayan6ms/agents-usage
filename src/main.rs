@@ -45,11 +45,11 @@ const OPEN_REFRESH_FRESHNESS: Duration = Duration::from_secs(5);
 const MOBILE_REFRESH_FRESHNESS: Duration = Duration::from_secs(5);
 // Routine quota reads use pooled HTTPS and run concurrently. Keep memory-heavy
 // CLI fallbacks (Codex App Server, Claude/Grok auth refresh) serialized via
-// `cli`, while letting up to two Antigravity CLI checks overlap with each other
-// and with fast HTTPS reads.
+// `cli`, while letting up to six Antigravity CLI checks start together in
+// parallel alongside fast HTTPS reads.
 const MAX_CLI_CONCURRENCY: usize = 1;
-const MAX_ANTIGRAVITY_RPC_CONCURRENCY: usize = 2;
-const INTERACTIVE_REFRESH_CONCURRENCY: usize = 8;
+const MAX_ANTIGRAVITY_RPC_CONCURRENCY: usize = 6;
+const INTERACTIVE_REFRESH_CONCURRENCY: usize = 12;
 const INTERACTIVE_DISCOVERY_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
@@ -1548,6 +1548,51 @@ async fn refresh_antigravity_account(
     }
 }
 
+fn sync_t3_antigravity_profile_caches(
+    records: &mut [AccountRecord],
+    t3_caches: &HashMap<String, antigravity::SavedQuota>,
+    now: i64,
+) -> bool {
+    let mut changed = false;
+    for record in records {
+        if record.provider_id != antigravity::ID || antigravity::is_manual_home(&record.home) {
+            continue;
+        }
+        let Some(profile_hash) = antigravity::t3_profile_hash(&record.home) else {
+            continue;
+        };
+        let Some(cached) = t3_caches.get(&profile_hash) else {
+            continue;
+        };
+        let mut incoming = cached.clone();
+        if let Some(email) = antigravity::local_email(&record.home)
+            .or_else(|| record.snapshot.as_ref().and_then(|s| s.email.clone()))
+        {
+            incoming.set_email(email);
+        }
+        let mut snapshot = incoming.snapshot();
+        let existing_fetched_at = record.snapshot.as_ref().and_then(|s| s.fetched_at);
+        if existing_fetched_at
+            .is_some_and(|prev| snapshot.fetched_at.is_none_or(|next| next <= prev))
+        {
+            continue;
+        }
+        if let Some(existing) = record.snapshot.as_ref() {
+            if snapshot.plan_type.is_none()
+                && normalized_account_email(existing.email.as_deref())
+                    == normalized_account_email(snapshot.email.as_deref())
+            {
+                snapshot.plan_type.clone_from(&existing.plan_type);
+            }
+            preserve_unexpired_reset_timers(existing, &mut snapshot, now);
+        }
+        record.snapshot = Some(snapshot);
+        record.last_error = None;
+        changed = true;
+    }
+    changed
+}
+
 async fn refresh_known_accounts(
     codex_path: Option<PathBuf>,
     accounts: Arc<Mutex<Vec<AccountRecord>>>,
@@ -1555,8 +1600,9 @@ async fn refresh_known_accounts(
     ui: slint::Weak<MainWindow>,
     last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
     limiters: RefreshLimiters,
+    force: bool,
 ) {
-    let targets = accounts
+    let mut targets = accounts
         .lock()
         .map(|records| {
             records
@@ -1580,6 +1626,9 @@ async fn refresh_known_accounts(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // Launch slower Antigravity CLI checks first so they start immediately at
+    // t=0 alongside fast HTTPS providers instead of queueing behind them.
+    targets.sort_by_key(|(_, candidate, _, _)| candidate.provider_id != antigravity::ID);
 
     let operation_semaphore = Arc::new(Semaphore::new(INTERACTIVE_REFRESH_CONCURRENCY));
     let refresh_targets = async {
@@ -1598,6 +1647,7 @@ async fn refresh_known_accounts(
                     codex_path.as_deref(),
                     cached_plan,
                     previous_fetched_at,
+                    force,
                     &limiters.cli,
                 )
                 .await;
@@ -1693,6 +1743,7 @@ async fn discover_new_accounts(
                 codex_path.as_deref(),
                 None,
                 None,
+                true,
                 &limiters.cli,
             )
             .await;
@@ -2259,7 +2310,7 @@ fn spawn_worker(
                                 // Fast lane: refresh already-known enabled accounts concurrently.
                                 refresh_known_accounts(
                                     codex_path2.clone(), accounts2.clone(), config2.clone(), ui2.clone(), anchor2.clone(),
-                                    refresh_limiters2.clone(),
+                                    refresh_limiters2.clone(), force,
                                 ).await;
 
                                 // Once known accounts are current, the visible refresh operation is done.
@@ -2293,13 +2344,14 @@ fn spawn_worker(
                             });
                         }
                         WorkerCommand::ReadAntigravityReport => {
+                            let t3_caches = antigravity::read_t3_profile_caches();
                             let raw_report = antigravity::read_effective_report();
+                            let now = chrono::Utc::now().timestamp();
                             let changed = if let (Ok(mut records), Ok(mut settings)) = (accounts.lock(), config.lock()) {
+                                let mut any_changed = sync_t3_antigravity_profile_caches(&mut records, &t3_caches, now);
                                 let report = raw_report
                                     .filter(|value| !antigravity::report_covered_by_t3(&settings, value));
-                                if settings.antigravity_report == report {
-                                    false
-                                } else {
+                                if settings.antigravity_report != report {
                                     let accounts_before = settings.accounts.clone();
                                     antigravity::set_quota(&mut settings, report);
                                     reconcile_live_accounts(&mut records, &mut settings, false);
@@ -2311,8 +2363,9 @@ fn spawn_worker(
                                     if settings.accounts != accounts_before && let Err(error) = config::save(&settings) {
                                         eprintln!("settings: could not save imported Antigravity account: {error}");
                                     }
-                                    true
+                                    any_changed = true;
                                 }
+                                any_changed
                             } else { false };
                             if changed {
                                 persist_usage_cache(&accounts);
@@ -3820,13 +3873,16 @@ mod tests {
         let operation = Arc::new(Semaphore::new(super::INTERACTIVE_REFRESH_CONCURRENCY));
 
         // Multiple HTTP-backed accounts (including Codex direct HTTP) can run
-        // concurrently alongside two Antigravity CLI profiles.
+        // concurrently alongside up to MAX_ANTIGRAVITY_RPC_CONCURRENCY
+        // Antigravity CLI profiles.
         let codex_permit_1 = limiters.acquire(providers::OPENAI, &operation).await.unwrap();
         let codex_permit_2 = limiters.acquire(providers::OPENAI, &operation).await.unwrap();
-        let agy_permit_1 = limiters.acquire(antigravity::ID, &operation).await.unwrap();
-        let agy_permit_2 = limiters.acquire(antigravity::ID, &operation).await.unwrap();
+        let mut agy_permits = Vec::new();
+        for _ in 0..super::MAX_ANTIGRAVITY_RPC_CONCURRENCY {
+            agy_permits.push(limiters.acquire(antigravity::ID, &operation).await.unwrap());
+        }
 
-        // A third Antigravity job must block while two hold the Antigravity permits.
+        // An additional Antigravity job must block once the concurrency cap is held.
         let blocked_agy = tokio::time::timeout(
             Duration::from_millis(30),
             limiters.acquire(antigravity::ID, &operation),
@@ -3846,12 +3902,82 @@ mod tests {
         drop(cli_permit);
         drop(codex_permit_1);
         drop(codex_permit_2);
-        drop(agy_permit_1);
-        drop(agy_permit_2);
+        drop(agy_permits);
 
         // Once released, both permits can be acquired again immediately.
         let _cli_again = limiters.cli.acquire().await.unwrap();
         let _agy_again = limiters.acquire(antigravity::ID, &operation).await.unwrap();
+    }
+
+    #[test]
+    fn sync_t3_antigravity_profile_caches_updates_fresher_profiles_without_regressing() {
+        use crate::domain::AccountRecord;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let profile_hash = "a".repeat(64);
+        let profile_home = PathBuf::from(format!("/tmp/t3/userdata/providers/antigravity/{profile_hash}"));
+        let now = 1_800_000_000_i64;
+        let existing_snapshot = UsageSnapshot {
+            quota_identity: None,
+            email: Some("user@example.com".into()),
+            plan_type: Some("Google AI Pro".into()),
+            bucket_name: Some("Antigravity".into()),
+            windows: vec![crate::domain::RateWindow {
+                pool_id: None,
+                label: Some("Weekly".into()),
+                used_percent: 40.0,
+                duration_mins: Some(10_080),
+                resets_at: Some(now + 1000),
+            }],
+            reset_available_count: 0,
+            reset_credits: Vec::new(),
+            fetched_at: Some(now - 60),
+        };
+        let mut records = vec![AccountRecord {
+            id: super::account_id(antigravity::ID, &profile_home),
+            provider_id: antigravity::ID.into(),
+            home: profile_home,
+            display_name: "user".into(),
+            color_name: "teal".into(),
+            enabled: true,
+            pin_short: false,
+            expanded: false,
+            name_revealed: false,
+            email_revealed: false,
+            confirm_credit_id: String::new(),
+            snapshot: Some(existing_snapshot),
+            last_error: Some("transient error".into()),
+        }];
+
+        let older_quota: antigravity::SavedQuota = serde_json::from_value(serde_json::json!({
+            "windows": [{"id": "gemini-weekly", "remaining": 0.9, "reset_at": now + 1000}],
+            "email": null,
+            "plan": null,
+            "saved_at": now - 120
+        }))
+        .unwrap();
+        let mut caches = HashMap::from([(profile_hash.clone(), older_quota)]);
+        assert!(!super::sync_t3_antigravity_profile_caches(&mut records, &caches, now));
+        assert_eq!(records[0].snapshot.as_ref().unwrap().windows[0].used_percent, 40.0);
+
+        let fresher_quota: antigravity::SavedQuota = serde_json::from_value(serde_json::json!({
+            "windows": [{"id": "gemini-weekly", "remaining": 0.25, "reset_at": null}],
+            "email": null,
+            "plan": null,
+            "saved_at": now
+        }))
+        .unwrap();
+        caches.insert(profile_hash, fresher_quota);
+        assert!(super::sync_t3_antigravity_profile_caches(&mut records, &caches, now));
+        let updated = records[0].snapshot.as_ref().unwrap();
+        assert!((updated.windows[0].used_percent - 75.0).abs() < 0.01);
+        assert_eq!(updated.plan_type.as_deref(), Some("Google AI Pro"));
+        assert_eq!(updated.windows[0].resets_at, Some(now + 1000));
+        assert!(records[0].last_error.is_none());
+
+        // Re-running with the same timestamp must be a no-op.
+        assert!(!super::sync_t3_antigravity_profile_caches(&mut records, &caches, now));
     }
 
     #[test]

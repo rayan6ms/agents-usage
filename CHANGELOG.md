@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.3 — 2026-12-24
+
+- Run up to six Antigravity CLI profile refreshes in parallel (prioritized ahead of fast HTTPS providers) and return quota as soon as the complete JSON payload arrives on stdout while reaping CLI shutdown cleanly in the background.
+- Sync fresher readings from T3 Code's local per-profile status caches (`~/.t3/caches/*.json`) automatically into T3 Antigravity accounts with zero-read mtime fingerprinting, and reuse very fresh (<15s) T3 cache readings on automatic tray/mobile opens while keeping manual Refresh live.
+
 ## 0.6.2 — 2026-12-19
 
 - Show the first two quota pools on the collapsed CLIProxyAPI group, including weekly and 5-hour limits for standard Codex accounts.

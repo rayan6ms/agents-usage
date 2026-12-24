@@ -228,6 +228,7 @@ pub async fn read_account_with_plan(
     codex_path: Option<&Path>,
     cached_plan: Option<String>,
     previous_fetched_at: Option<i64>,
+    force: bool,
     cli_semaphore: &Semaphore,
 ) -> Result<ProviderReading, ProviderError> {
     if crate::cliproxyapi::is_provider(&candidate.provider_id) {
@@ -248,7 +249,8 @@ pub async fn read_account_with_plan(
         ANTHROPIC => read_claude(&candidate.home, cli_semaphore).await,
         GOOGLE => read_gemini(&candidate.home).await,
         antigravity::ID => {
-            antigravity::read_t3_account(&candidate.home, cached_plan, previous_fetched_at).await
+            antigravity::read_t3_account(&candidate.home, cached_plan, previous_fetched_at, force)
+                .await
         }
         CURSOR => read_cursor(&candidate.home).await,
         XAI => read_grok(&candidate.home, cli_semaphore).await,

@@ -45,7 +45,7 @@ The Gemini adapter refreshes an expired access token with the installed-applicat
 
 Agents Usage keeps Antigravity quota up to date without reading Google OAuth tokens or calling Google quota endpoints directly:
 
-1. **T3 Code Antigravity accounts:** Agents Usage automatically discovers every personal Google Antigravity sign-in configured in T3 Code (`~/.t3/userdata/providers/antigravity/*`), tracks each account separately, and refreshes each profile through the official Antigravity CLI in a warm per-profile isolated home (copying the profile token for the duration of the command and removing the copy immediately afterward).
+1. **T3 Code Antigravity accounts:** Agents Usage automatically discovers every personal Google Antigravity sign-in configured in T3 Code (`~/.t3/userdata/providers/antigravity/*`), tracks each account separately, syncs fresher readings from T3 Code’s local status cache as they arrive, and refreshes up to six profiles in parallel through the official Antigravity CLI in warm per-profile isolated homes (copying the profile token for the duration of the command and removing the copy immediately on exit).
 2. **Official standalone Antigravity CLI (`agy`):** When Google’s standalone `agy` CLI 1.5.22 or later is signed in (and no T3 Code profiles cover it), opening the tray or pressing **Refresh** runs `agy usage --json` and updates the dashboard and phone companion.
 3. **T3 Code local cache:** When T3 Code’s non-secret provider status cache (`~/.t3/caches/*.json`) holds fresher `usageLimits`, Agents Usage can also adopt those readings.
 4. **Manual or status-line import:** You can still pipe a report directly at any time:

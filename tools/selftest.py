@@ -75,8 +75,8 @@ assert 'activate_existing_instance_async(open_on_start)' in main
 assert 'RefreshAtStartup' not in main
 assert 'STARTUP_REFRESH_DELAY' not in main
 assert 'MAX_CLI_CONCURRENCY: usize = 1' in main
-assert 'MAX_ANTIGRAVITY_RPC_CONCURRENCY: usize = 2' in main
-assert 'INTERACTIVE_REFRESH_CONCURRENCY: usize = 8' in main
+assert 'MAX_ANTIGRAVITY_RPC_CONCURRENCY: usize = 6' in main
+assert 'INTERACTIVE_REFRESH_CONCURRENCY: usize = 12' in main
 assert 'fonts-noto-core' in release_workflow and 'fonts-noto-core' in (root / 'packaging/linux/Containerfile.portable').read_text()
 assert '.renderer_name("software".into())' in main
 assert 'EmbedForSoftwareRenderer' in (root / 'build.rs').read_text()

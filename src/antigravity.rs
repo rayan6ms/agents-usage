@@ -12,7 +12,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -27,7 +27,9 @@ const SETTINGS_FILE: &str = "settings.json";
 const MAX_REPORT_BYTES: u64 = 1024 * 1024;
 const MAX_PROFILE_FILE_BYTES: u64 = 64 * 1024;
 const CLI_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+const CLI_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 const ACP_TIER_TIMEOUT: Duration = Duration::from_secs(6);
+const T3_CACHE_FRESH_SECS: i64 = 15;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct SavedQuota {
@@ -331,6 +333,10 @@ impl SavedQuota {
         }
     }
 
+    pub fn set_email(&mut self, email: String) {
+        self.email = Some(email);
+    }
+
     pub fn saved_label(&self) -> String {
         chrono::DateTime::from_timestamp(self.saved_at, 0)
             .map(|time| {
@@ -611,10 +617,28 @@ fn sha256_hex(value: &str) -> String {
     out
 }
 
-fn read_t3_cache_for_profile(profile: &Path) -> Option<SavedQuota> {
-    let profile_hash = profile.file_name()?.to_str()?.to_ascii_lowercase();
-    let mut newest = None;
-    for dir in t3_cache_dirs() {
+pub fn t3_profile_hash(profile: &Path) -> Option<String> {
+    let hash = profile.file_name()?.to_str()?.to_ascii_lowercase();
+    (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hash)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CacheFileStamp {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Clone, Default)]
+struct T3CacheSnapshot {
+    stamps: Vec<CacheFileStamp>,
+    by_profile: HashMap<String, SavedQuota>,
+    newest_any: Option<SavedQuota>,
+}
+
+fn collect_t3_cache_stamps(dirs: &[PathBuf]) -> Vec<CacheFileStamp> {
+    let mut stamps = Vec::new();
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -629,26 +653,77 @@ fn read_t3_cache_for_profile(profile: &Path) -> Option<SavedQuota> {
             if !metadata.is_file() || metadata.len() > MAX_REPORT_BYTES {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(root) = serde_json::from_slice::<Value>(
-                bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
-            ) else {
-                continue;
-            };
-            let Some(instance_id) = root.get("instanceId").and_then(Value::as_str) else {
-                continue;
-            };
-            if sha256_hex(instance_id) != profile_hash {
-                continue;
-            }
-            if let Some(parsed) = SavedQuota::parse_t3_cache(&bytes) {
-                newest = SavedQuota::pick_fresher(newest, Some(parsed));
+            stamps.push(CacheFileStamp {
+                path,
+                modified: metadata.modified().ok(),
+                len: metadata.len(),
+            });
+        }
+    }
+    stamps.sort_by(|a, b| a.path.cmp(&b.path));
+    stamps
+}
+
+fn scan_t3_cache_stamps(stamps: &[CacheFileStamp]) -> (HashMap<String, SavedQuota>, Option<SavedQuota>) {
+    let mut by_profile: HashMap<String, SavedQuota> = HashMap::new();
+    let mut newest_any: Option<SavedQuota> = None;
+    for stamp in stamps {
+        let Ok(bytes) = fs::read(&stamp.path) else {
+            continue;
+        };
+        let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let Some(parsed) = SavedQuota::parse_t3_cache(stripped) else {
+            continue;
+        };
+        newest_any = SavedQuota::pick_fresher(newest_any, Some(parsed.clone()));
+        if let Ok(root) = serde_json::from_slice::<Value>(stripped)
+            && let Some(instance_id) = root.get("instanceId").and_then(Value::as_str)
+        {
+            let hash = sha256_hex(instance_id);
+            let existing = by_profile.remove(&hash);
+            if let Some(merged) = SavedQuota::pick_fresher(existing, Some(parsed)) {
+                by_profile.insert(hash, merged);
             }
         }
     }
-    newest
+    (by_profile, newest_any)
+}
+
+#[cfg(test)]
+fn scan_t3_cache_dirs(dirs: &[PathBuf]) -> (HashMap<String, SavedQuota>, Option<SavedQuota>) {
+    let stamps = collect_t3_cache_stamps(dirs);
+    scan_t3_cache_stamps(&stamps)
+}
+
+fn t3_cache_snapshot() -> T3CacheSnapshot {
+    static CACHE: OnceLock<StdMutex<T3CacheSnapshot>> = OnceLock::new();
+    let dirs = t3_cache_dirs();
+    let stamps = collect_t3_cache_stamps(&dirs);
+    let cache = CACHE.get_or_init(|| StdMutex::new(T3CacheSnapshot::default()));
+    {
+        let guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.stamps == stamps {
+            return guard.clone();
+        }
+    }
+    let (by_profile, newest_any) = scan_t3_cache_stamps(&stamps);
+    let updated = T3CacheSnapshot {
+        stamps,
+        by_profile,
+        newest_any,
+    };
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = updated.clone();
+    updated
+}
+
+pub fn read_t3_profile_caches() -> HashMap<String, SavedQuota> {
+    t3_cache_snapshot().by_profile
+}
+
+fn read_t3_cache_for_profile(profile: &Path) -> Option<SavedQuota> {
+    let profile_hash = t3_profile_hash(profile)?;
+    t3_cache_snapshot().by_profile.remove(&profile_hash)
 }
 
 fn report_path() -> PathBuf {
@@ -721,36 +796,8 @@ fn t3_cache_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn read_t3_cache_in_dir(dir: &Path) -> Option<SavedQuota> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut newest: Option<SavedQuota> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.len() > MAX_REPORT_BYTES {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if let Some(parsed) = SavedQuota::parse_t3_cache(&bytes) {
-            newest = SavedQuota::pick_fresher(newest, Some(parsed));
-        }
-    }
-    newest
-}
-
 pub fn read_t3_cache() -> Option<SavedQuota> {
-    let mut newest = None;
-    for dir in t3_cache_dirs() {
-        newest = SavedQuota::pick_fresher(newest, read_t3_cache_in_dir(&dir));
-    }
-    newest
+    t3_cache_snapshot().newest_any
 }
 
 /// Return the freshest available local Antigravity reading across the saved
@@ -857,10 +904,17 @@ async fn read_bounded(pipe: impl AsyncRead + Unpin, limit: u64) -> io::Result<Ve
     Ok(bytes)
 }
 
+enum CliCleanupGuard {
+    Warm(#[allow(dead_code)] WarmProfileCliHome),
+    Isolated(#[allow(dead_code)] IsolatedCliHome),
+    None,
+}
+
 async fn run_agy_usage_cli(
     executable: &Path,
     isolated_home: Option<&Path>,
     working_dir: &Path,
+    cleanup_guard: CliCleanupGuard,
 ) -> Result<SavedQuota, CliRefreshError> {
     let mut command = Command::new(executable);
     command
@@ -900,14 +954,70 @@ async fn run_agy_usage_cli(
         command.env("USERPROFILE", home);
     }
 
-    let (status, stdout, stderr) = tokio::time::timeout(CLI_REFRESH_TIMEOUT, async {
+    let outcome = tokio::time::timeout(CLI_REFRESH_TIMEOUT, async move {
         let mut child = command.spawn()?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        tokio::try_join!(child.wait(), read_bounded(stdout, MAX_REPORT_BYTES), read_bounded(stderr, 16 * 1024))
-    }).await
-        .map_err(|_| CliRefreshError::Failed("Antigravity CLI timed out; showing the last update".into()))?
-        .map_err(|_| CliRefreshError::Failed("Could not run the Antigravity CLI.".into()))?;
+        let stderr_task = tokio::spawn(read_bounded(stderr, 16 * 1024));
+        let mut stdout_reader = BufReader::new(stdout.take(MAX_REPORT_BYTES + 1));
+        let mut stdout_buf = Vec::new();
+        let mut line = Vec::new();
+
+        loop {
+            line.clear();
+            let read = stdout_reader.read_until(b'\n', &mut line).await?;
+            if read == 0 {
+                break;
+            }
+            stdout_buf.extend_from_slice(&line);
+            if stdout_buf.len() as u64 > MAX_REPORT_BYTES {
+                break;
+            }
+            // `agy usage --json` emits the complete JSON payload on stdout
+            // ~350-400ms before its embedded language server finishes shutting
+            // down. Return as soon as a valid SUCCESS report parses, while
+            // letting the child exit cleanly in the background before dropping
+            // the isolated home / token cleanup guard.
+            if stdout_buf
+                .iter()
+                .rev()
+                .find(|byte| !byte.is_ascii_whitespace())
+                == Some(&b'}')
+                && let Ok((report, _)) =
+                    SavedQuota::parse(&stdout_buf, chrono::Utc::now().timestamp())
+            {
+                tokio::spawn(async move {
+                    let _guard = cleanup_guard;
+                    let _stdout = stdout_reader;
+                    let _stderr = stderr_task;
+                    if tokio::time::timeout(CLI_SHUTDOWN_GRACE, child.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                });
+                return Ok::<_, io::Error>(Ok(report));
+            }
+        }
+
+        let status = child.wait().await?;
+        let stderr = stderr_task
+            .await
+            .unwrap_or_else(|_| Ok(Vec::new()))
+            .unwrap_or_default();
+        drop(cleanup_guard);
+        Ok(Err((status, stdout_buf, stderr)))
+    })
+    .await
+    .map_err(|_| CliRefreshError::Failed("Antigravity CLI timed out; showing the last update".into()))?
+    .map_err(|_| CliRefreshError::Failed("Could not run the Antigravity CLI.".into()))?;
+
+    let (status, stdout, stderr) = match outcome {
+        Ok(report) => return Ok(report),
+        Err(raw) => raw,
+    };
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
@@ -1024,12 +1134,34 @@ pub async fn read_t3_account(
     profile: &Path,
     cached_plan: Option<String>,
     previous_fetched_at: Option<i64>,
+    force: bool,
 ) -> Result<ProviderReading, ProviderError> {
     let email = local_email(profile).ok_or_else(|| {
         ProviderError::Message(
             "Open Antigravity in T3 Code to sign in with Google, then refresh".into(),
         )
     })?;
+    // On automatic tray/mobile opens (`!force`), reuse T3 Code's local status
+    // cache if T3 Code just updated this profile within the last few seconds
+    // and we already know the plan tier. Manual Refresh always queries live.
+    if !force
+        && cached_plan.is_some()
+        && let Some(mut cached) = read_t3_cache_for_profile(profile)
+    {
+        let now = chrono::Utc::now().timestamp();
+        if now.saturating_sub(cached.saved_at) <= T3_CACHE_FRESH_SECS
+            && previous_fetched_at.is_none_or(|prev| cached.saved_at >= prev)
+        {
+            cached.email = Some(email);
+            if cached.plan.is_none() {
+                cached.plan = cached_plan;
+            }
+            return Ok(ProviderReading {
+                snapshot: cached.snapshot(),
+                notice: None,
+            });
+        }
+    }
     let executable = managed_executable(profile).or_else(locate_agy_executable);
     let cli_error = if let Some(executable) = executable {
         let mut last_error = None;
@@ -1042,9 +1174,14 @@ pub async fn read_t3_account(
                     "Could not prepare isolated Antigravity CLI environment".into(),
                 )
             })?;
-            let output =
-                run_agy_usage_cli(&executable, Some(isolated.path()), isolated.path()).await;
-            drop(isolated);
+            let isolated_path = isolated.path().to_path_buf();
+            let output = run_agy_usage_cli(
+                &executable,
+                Some(&isolated_path),
+                &isolated_path,
+                CliCleanupGuard::Warm(isolated),
+            )
+            .await;
             match output {
                 Ok(mut report) => {
                     report.email = Some(email);
@@ -1116,9 +1253,12 @@ pub async fn refresh_live(previous: Option<SavedQuota>) -> Option<Result<SavedQu
             let fallback_cwd = std::env::temp_dir();
             let working_dir = empty_cwd
                 .as_ref()
-                .map(IsolatedCliHome::path)
-                .unwrap_or(fallback_cwd.as_path());
-            match run_agy_usage_cli(&executable, None, working_dir).await {
+                .map(|dir| dir.path().to_path_buf())
+                .unwrap_or(fallback_cwd);
+            let cleanup_guard = empty_cwd
+                .map(CliCleanupGuard::Isolated)
+                .unwrap_or(CliCleanupGuard::None);
+            match run_agy_usage_cli(&executable, None, &working_dir, cleanup_guard).await {
                 Ok(parsed) => {
                     let report = parsed.with_fallback_metadata(fallback_meta);
                     let Ok(_lock) = report_lock() else {
@@ -1479,29 +1619,137 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn t3_profile_cache_scanner_indexes_profiles_by_instance_hash() {
+        let root = std::env::temp_dir().join(format!("agents-usage-t3-scan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let make_cache = |instance_id: &str, checked_at: &str, used: f64| {
+            json!({
+                "driver": "antigravity",
+                "instanceId": instance_id,
+                "usageLimits": {
+                    "checkedAt": checked_at,
+                    "windows": [
+                        {"id": "gemini-5h", "usedPercent": used, "windowDurationMins": 300},
+                        {"id": "gemini-weekly", "usedPercent": used, "windowDurationMins": 10080}
+                    ]
+                }
+            })
+            .to_string()
+        };
+        fs::write(
+            root.join("antigravity.json"),
+            make_cache("antigravity", "2026-12-24T14:24:46Z", 12.0),
+        )
+        .unwrap();
+        fs::write(
+            root.join("antigravity_two.json"),
+            make_cache("antigravity_two", "2026-12-24T14:25:00Z", 45.0),
+        )
+        .unwrap();
+        fs::write(
+            root.join("codex.json"),
+            json!({"driver": "codex", "instanceId": "codex"}).to_string(),
+        )
+        .unwrap();
+
+        let (by_profile, newest_any) = scan_t3_cache_dirs(std::slice::from_ref(&root));
+        assert_eq!(by_profile.len(), 2);
+        let first = by_profile.get(&sha256_hex("antigravity")).unwrap();
+        let second = by_profile.get(&sha256_hex("antigravity_two")).unwrap();
+        assert!((first.snapshot().windows[0].used_percent - 12.0).abs() < 0.01);
+        assert!((second.snapshot().windows[0].used_percent - 45.0).abs() < 0.01);
+        assert_eq!(newest_any.unwrap().saved_at, second.saved_at);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_agy_usage_cli_returns_on_complete_json_before_shutdown_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("agents-usage-agy-stream-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("fake-agy");
+        let payload = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-5h", "remaining_fraction": 0.8},
+                            {"id": "gemini-weekly", "remaining_fraction": 0.6}
+                        ]
+                    }]
+                }
+            }
+        });
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\nsleep 0.6\n", payload),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let isolated = IsolatedCliHome::empty().unwrap();
+        let isolated_path = isolated.path().to_path_buf();
+        let started = std::time::Instant::now();
+        let report = run_agy_usage_cli(
+            &script,
+            Some(&isolated_path),
+            &isolated_path,
+            CliCleanupGuard::Isolated(isolated),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(report.snapshot().windows.len(), 2);
+        // Should return as soon as the JSON line arrives instead of waiting for
+        // the 600ms shutdown tail.
+        assert!(elapsed < Duration::from_millis(450), "elapsed was {elapsed:?}");
+
+        // The background reaper must still clean up the isolated directory once
+        // the child exits cleanly.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while isolated_path.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!isolated_path.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "Requires local T3 Code Antigravity profiles and network access"]
     async fn live_t3_antigravity_profiles_return_quota_and_plan() {
         let home = discovery::user_home().expect("HOME");
         let found = t3_candidates(&home);
         assert!(!found.is_empty(), "No T3 Antigravity profiles found");
+        let started = std::time::Instant::now();
+        let mut jobs = tokio::task::JoinSet::new();
         for candidate in found {
-            let reading = read_t3_account(&candidate.home, None, None).await.unwrap();
+            jobs.spawn(async move {
+                let t0 = std::time::Instant::now();
+                let reading = read_t3_account(&candidate.home, Some("Google AI Pro".into()), None, true)
+                    .await
+                    .unwrap();
+                (reading, t0.elapsed())
+            });
+        }
+        while let Some(joined) = jobs.join_next().await {
+            let (reading, elapsed) = joined.unwrap();
             assert!(!reading.snapshot.windows.is_empty());
             println!(
-                "Antigravity live: email={:?} plan={:?} windows={}",
+                "Antigravity live ({elapsed:.2?}): email={:?} plan={:?} windows={}",
                 reading.snapshot.email,
                 reading.snapshot.plan_type,
                 reading.snapshot.windows.len()
             );
-            for w in &reading.snapshot.windows {
-                println!(
-                    "  - {:?}: {:.1}% remaining (resets_at={:?})",
-                    w.label,
-                    100.0 - w.used_percent,
-                    w.resets_at
-                );
-            }
         }
+        println!("Total parallel wall time: {:.2?}", started.elapsed());
     }
 }
