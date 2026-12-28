@@ -14,12 +14,22 @@ done
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in
-  x86_64) RPM_ARCH=x86_64; DEB_ARCH=amd64; APPIMAGE_ARCH=x86_64 ;;
-  aarch64) RPM_ARCH=aarch64; DEB_ARCH=arm64; APPIMAGE_ARCH=aarch64 ;;
+  x86_64)
+    RPM_ARCH=x86_64
+    DEB_ARCH=amd64
+    APPIMAGE_ARCH=x86_64
+    APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+    ;;
+  aarch64)
+    RPM_ARCH=aarch64
+    DEB_ARCH=arm64
+    APPIMAGE_ARCH=aarch64
+    APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+    ;;
   *) echo "Unsupported package architecture: $HOST_ARCH" >&2; exit 1 ;;
 esac
 
-./tools/build-release.sh
+./tools/selftest.py
 
 DIST="$ROOT/dist"
 PACKAGES="$DIST/packages"
@@ -54,16 +64,27 @@ if [[ "${MAX_GLIBC#GLIBC_}" != "$(printf '%s\n' "${MAX_GLIBC#GLIBC_}" 2.36 | sor
 fi
 echo "Portable binary baseline: $MAX_GLIBC"
 
-# Keep the standalone Linux tarball portable across glibc 2.36+ distros too so
-# in-app self-updates work consistently everywhere.
+# Assemble the standalone Linux tarball directly from the glibc 2.36-portable
+# binary so in-app self-updates work consistently without building Rust twice.
 TARBALL_BUNDLE="$DIST/agents-usage-$VERSION-linux-$HOST_ARCH"
-if [[ -d "$TARBALL_BUNDLE/bin" ]]; then
-  install -m 0755 "$PORTABLE_BINARY" "$TARBALL_BUNDLE/bin/agents-usage"
-  (
-    cd "$DIST"
-    tar -czf "agents-usage-$VERSION-linux-$HOST_ARCH.tar.gz" "$(basename "$TARBALL_BUNDLE")"
-  )
-fi
+rm -rf "$TARBALL_BUNDLE"
+install -d \
+  "$TARBALL_BUNDLE/bin" \
+  "$TARBALL_BUNDLE/share/applications" \
+  "$TARBALL_BUNDLE/share/icons/hicolor/scalable/apps" \
+  "$TARBALL_BUNDLE/share/gnome-shell/extensions" \
+  "$TARBALL_BUNDLE/share/doc/agents-usage"
+install -m 0755 "$PORTABLE_BINARY" "$TARBALL_BUNDLE/bin/agents-usage"
+cp "$ROOT/packaging/linux/agents-usage.desktop.in" "$TARBALL_BUNDLE/share/applications/agents-usage.desktop.in"
+cp "$ROOT/packaging/linux/agents-usage-autostart.desktop.in" "$TARBALL_BUNDLE/share/applications/agents-usage-autostart.desktop.in"
+cp "$ROOT/packaging/linux/agents-usage.svg" "$TARBALL_BUNDLE/share/icons/hicolor/scalable/apps/agents-usage.svg"
+cp -a "$ROOT/integration/gnome-shell/extension" "$TARBALL_BUNDLE/share/gnome-shell/extensions/$EXT_UUID"
+cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_ASSETS.md" "$TARBALL_BUNDLE/share/doc/agents-usage/"
+cp -a "$ROOT/third_party" "$TARBALL_BUNDLE/share/doc/agents-usage/third_party"
+(
+  cd "$DIST"
+  tar -czf "agents-usage-$VERSION-linux-$HOST_ARCH.tar.gz" "$(basename "$TARBALL_BUNDLE")"
+)
 
 NATIVE="$WORK/native-root"
 install -d \
@@ -135,7 +156,8 @@ install -d \
   "$FLAT_BUILD/files/share/applications" \
   "$FLAT_BUILD/files/share/icons/hicolor/scalable/apps" \
   "$FLAT_BUILD/files/share/metainfo" \
-  "$FLAT_BUILD/files/share/gnome-shell/extensions"
+  "$FLAT_BUILD/files/share/gnome-shell/extensions" \
+  "$FLAT_BUILD/files/share/doc/agents-usage"
 install -m 0755 "$PORTABLE_BINARY" "$FLAT_BUILD/files/libexec/agents-usage"
 install -m 0755 packaging/linux/portable-launcher.sh "$FLAT_BUILD/files/bin/agents-usage"
 sed \
@@ -149,7 +171,10 @@ install -m 0644 packaging/linux/io.github.agentsusagetray.AgentsUsage.metainfo.x
   "$FLAT_BUILD/files/share/metainfo/$APP_ID.metainfo.xml"
 cp -a integration/gnome-shell/extension \
   "$FLAT_BUILD/files/share/gnome-shell/extensions/$EXT_UUID"
-flatpak build "$FLAT_BUILD" sh -c 'ldd /app/libexec/agents-usage >/dev/null'
+install -m 0644 README.md LICENSE THIRD_PARTY_ASSETS.md \
+  "$FLAT_BUILD/files/share/doc/agents-usage/"
+cp -a third_party "$FLAT_BUILD/files/share/doc/agents-usage/third_party"
+flatpak build "$FLAT_BUILD" sh -c 'linked="$(ldd /app/libexec/agents-usage)" && ! printf "%s\n" "$linked" | grep -q "not found"'
 flatpak build-finish \
   --command=agents-usage \
   --share=ipc \
@@ -173,7 +198,8 @@ install -d \
   "$APPDIR/usr/share/applications" \
   "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
   "$APPDIR/usr/share/metainfo" \
-  "$APPDIR/usr/share/gnome-shell/extensions"
+  "$APPDIR/usr/share/gnome-shell/extensions" \
+  "$APPDIR/usr/share/doc/agents-usage"
 install -m 0755 "$PORTABLE_BINARY" "$APPDIR/usr/libexec/agents-usage"
 install -m 0755 packaging/linux/portable-launcher.sh "$APPDIR/AppRun"
 sed 's|"@EXEC@"|agents-usage|' packaging/linux/agents-usage.desktop.in \
@@ -187,6 +213,9 @@ install -m 0644 packaging/linux/io.github.agentsusagetray.AgentsUsage.metainfo.x
   "$APPDIR/usr/share/metainfo/io.github.agentsusagetray.AgentsUsage.metainfo.xml"
 cp -a integration/gnome-shell/extension \
   "$APPDIR/usr/share/gnome-shell/extensions/$EXT_UUID"
+install -m 0644 README.md LICENSE THIRD_PARTY_ASSETS.md \
+  "$APPDIR/usr/share/doc/agents-usage/"
+cp -a third_party "$APPDIR/usr/share/doc/agents-usage/third_party"
 
 podman run --rm \
   --volume "$ROOT:/workspace:Z" \
@@ -194,11 +223,14 @@ podman run --rm \
   localhost/agents-usage-builder:bookworm \
   sh -c 'ldd /workspace/target/portable/release/agents-usage | while read -r soname arrow library rest; do [ "$arrow" = "=>" ] || continue; case "$library" in /lib/*|/usr/lib/*) ;; *) continue ;; esac; case "$(basename "$library")" in libc.so.*|libm.so.*|libpthread.so.*|librt.so.*|libdl.so.*|ld-linux-*) continue ;; esac; cp -L "$library" /appdir/usr/lib/; done'
 
-APPIMAGETOOL="$CACHE/appimagetool-$APPIMAGE_ARCH.AppImage"
-if [[ ! -x "$APPIMAGETOOL" ]]; then
+APPIMAGETOOL_VERSION="1.9.1"
+APPIMAGETOOL="$CACHE/appimagetool-$APPIMAGETOOL_VERSION-$APPIMAGE_ARCH.AppImage"
+if [[ ! -x "$APPIMAGETOOL" ]] || ! printf '%s  %s\n' "$APPIMAGETOOL_SHA256" "$APPIMAGETOOL" | sha256sum -c - >/dev/null 2>&1; then
+  rm -f "$APPIMAGETOOL"
   curl --fail --location \
-    "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$APPIMAGE_ARCH.AppImage" \
+    "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-$APPIMAGE_ARCH.AppImage" \
     --output "$APPIMAGETOOL"
+  printf '%s  %s\n' "$APPIMAGETOOL_SHA256" "$APPIMAGETOOL" | sha256sum -c -
   chmod 0755 "$APPIMAGETOOL"
 fi
 ARCH="$APPIMAGE_ARCH" "$APPIMAGETOOL" --appimage-extract-and-run \

@@ -4,8 +4,8 @@ use crate::config::{AppConfig, MobileConfig, MobileDevice, MobilePairing};
 use crate::domain::AccountRecord;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HeaderName, LOCATION, SET_COOKIE,
-    RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, ETAG, HOST, HeaderName,
+    IF_NONE_MATCH, LOCATION, ORIGIN, RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -27,8 +27,13 @@ const PAIRING_TTL_SECONDS: i64 = 10 * 60;
 // active until explicitly revoked. Ten years avoids routine re-pairing.
 const SESSION_COOKIE_MAX_AGE_SECONDS: i64 = 10 * 365 * 24 * 60 * 60;
 const FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
+const PAIR_DISK_FALLBACK_COOLDOWN: Duration = Duration::from_secs(2);
+const PAIR_FAILURE_COOLDOWN: Duration = Duration::from_millis(500);
+const RESET_DISPATCH_COOLDOWN: Duration = Duration::from_secs(2);
+const ASSET_ETAG: &str = concat!("\"agents-usage-", env!("CARGO_PKG_VERSION"), "\"");
 const REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
 const PERMISSIONS_POLICY: HeaderName = HeaderName::from_static("permissions-policy");
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 const INDEX_HTML: &str = include_str!("../mobile/index.html");
 const APP_CSS: &str = include_str!("../mobile/app.css");
 const APP_JS: &str = include_str!("../mobile/app.js");
@@ -56,6 +61,10 @@ struct MobileServerState {
     tx: UnboundedSender<WorkerCommand>,
     persist_config: bool,
     last_forced_refresh: Arc<Mutex<Option<Instant>>>,
+    last_pair_failure: Arc<Mutex<Option<Instant>>>,
+    last_disk_pair_check: Arc<Mutex<Option<Instant>>>,
+    last_reset_dispatch: Arc<Mutex<Option<Instant>>>,
+    pair_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +98,7 @@ struct MobileSnapshot {
 
 #[derive(Serialize)]
 struct MobileGroup {
+    id: String,
     key: usize,
     member_keys: Vec<usize>,
     account_count: String,
@@ -124,6 +134,8 @@ struct MobileAccount {
     masked_email: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bucket_name: Option<String>,
     pin_short: bool,
     expanded: bool,
     error: Option<String>,
@@ -174,6 +186,10 @@ pub async fn serve(
         tx,
         persist_config: true,
         last_forced_refresh: Arc::new(Mutex::new(None)),
+        last_pair_failure: Arc::new(Mutex::new(None)),
+        last_disk_pair_check: Arc::new(Mutex::new(None)),
+        last_reset_dispatch: Arc::new(Mutex::new(None)),
+        pair_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     let app = router(state);
     let address = match parse_bind_address(&mobile_config.bind, mobile_config.port) {
@@ -200,9 +216,8 @@ pub async fn serve(
     Ok(())
 }
 
-fn router(state: MobileServerState) -> Router {
-    let routes = Router::new()
-        .route("/", get(index))
+fn build_routes(state: MobileServerState, prefixed: bool) -> Router {
+    let base = Router::new()
         .route("/index.html", get(index))
         .route("/app.css", get(styles))
         .route("/app.js", get(script))
@@ -213,53 +228,76 @@ fn router(state: MobileServerState) -> Router {
         .route("/provider-icons/{provider}", get(provider_icon))
         .route("/icon-192.png", get(icon_192))
         .route("/icon-512.png", get(icon_512))
-        .route("/pair", get(pair))
         .route("/api/health", get(api_health))
         .route("/api/state", get(api_state))
         .route("/api/refresh", post(api_refresh))
         .route("/api/refresh-if-stale", post(api_refresh_if_stale))
-        .route("/api/reset-credit", post(api_reset_credit))
-        .with_state(state);
+        .route("/api/reset-credit", post(api_reset_credit));
+    let router = if prefixed {
+        base.route("/pair", get(pair_prefixed))
+    } else {
+        base.route("/", get(index)).route("/pair", get(pair_root))
+    };
+    router.with_state(state)
+}
+
+async fn redirect_agents_usage_prefix() -> Response {
+    let mut response = StatusCode::PERMANENT_REDIRECT.into_response();
+    response
+        .headers_mut()
+        .insert(LOCATION, HeaderValue::from_static("/agents-usage/"));
+    insert_security_headers(response.headers_mut());
+    response
+}
+
+fn router(state: MobileServerState) -> Router {
     // The second mount also permits a direct reverse proxy that preserves its
     // path prefix. Tailscale Serve normally strips the prefix before proxying.
+    // Redirect `/agents-usage` without a trailing slash so relative `./` URLs
+    // and `/agents-usage/` cookies resolve consistently.
     Router::new()
-        .merge(routes.clone())
-        .nest("/agents-usage", routes)
+        .merge(build_routes(state.clone(), false))
+        .route("/agents-usage", get(redirect_agents_usage_prefix))
+        .route("/agents-usage/", get(index))
+        .nest("/agents-usage", build_routes(state, true))
 }
 
-async fn index() -> Response {
-    static_response(
+async fn index(headers: HeaderMap) -> Response {
+    static_response_etag(
+        &headers,
         INDEX_HTML.as_bytes(),
         "text/html; charset=utf-8",
-        // The shell contains no account data. Keeping it in WebView's HTTP
-        // cache lets the Android app reopen the separately persisted last
-        // state when the desktop is offline, including on cleartext LAN origins
-        // where service workers are unavailable.
-        "private, max-age=3600",
+        // The shell contains no account data. `private, no-cache` stores it in
+        // WebView's HTTP cache for offline LOAD_CACHE_ELSE_NETWORK fallback
+        // while revalidating via ETag when online after desktop upgrades.
+        "private, no-cache",
     )
 }
 
-async fn styles() -> Response {
-    static_response(
+async fn styles(headers: HeaderMap) -> Response {
+    static_response_etag(
+        &headers,
         APP_CSS.as_bytes(),
         "text/css; charset=utf-8",
-        "public, max-age=3600",
+        "public, no-cache",
     )
 }
 
-async fn script() -> Response {
-    static_response(
+async fn script(headers: HeaderMap) -> Response {
+    static_response_etag(
+        &headers,
         APP_JS.as_bytes(),
         "text/javascript; charset=utf-8",
-        "public, max-age=3600",
+        "public, no-cache",
     )
 }
 
-async fn manifest() -> Response {
-    static_response(
+async fn manifest(headers: HeaderMap) -> Response {
+    static_response_etag(
+        &headers,
         MANIFEST.as_bytes(),
         "application/manifest+json",
-        "public, max-age=3600",
+        "public, no-cache",
     )
 }
 
@@ -312,33 +350,81 @@ async fn icon_512() -> Response {
     static_response(ICON_512, "image/png", "public, max-age=86400")
 }
 
+async fn pair_root(
+    state: State<MobileServerState>,
+    headers: HeaderMap,
+    query: Query<PairQuery>,
+) -> Response {
+    pair(state, headers, query, false).await
+}
+
+async fn pair_prefixed(
+    state: State<MobileServerState>,
+    headers: HeaderMap,
+    query: Query<PairQuery>,
+) -> Response {
+    pair(state, headers, query, true).await
+}
+
 async fn pair(
     State(state): State<MobileServerState>,
     headers: HeaderMap,
     Query(query): Query<PairQuery>,
+    prefixed: bool,
 ) -> Response {
     let Some(token) = query.token else {
         return unauthorized();
     };
+    if let Ok(last_fail) = state.last_pair_failure.lock()
+        && last_fail.is_some_and(|when| when.elapsed() < PAIR_FAILURE_COOLDOWN)
+    {
+        let mut response = (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many pairing attempts. Wait briefly and try again.",
+        )
+            .into_response();
+        response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        insert_security_headers(response.headers_mut());
+        return response;
+    }
+
+    let _pair_guard = state.pair_lock.lock().await;
     let now = chrono::Utc::now().timestamp();
     let supplied_hash = hash_token(&token);
     let session_token = new_token();
     let session_hash = hash_token(&session_token);
     let device_name = normalized_device_name(query.device.as_deref());
     let installation_id = normalized_installation_id(query.device_id.as_deref());
-    let Ok(mut current_config) = state.config.lock() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "Desktop configuration is unavailable.").into_response();
-    };
-    let mut next_config = current_config.clone();
     let pairing_matches = |pairing: &MobilePairing| {
         pairing.expires_at >= now
             && pairing.remaining_uses > 0
             && constant_time_eq(pairing.token_hash.as_bytes(), supplied_hash.as_bytes())
     };
+
+    let mut next_config = match state.config.lock() {
+        Ok(cfg) => cfg.clone(),
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Desktop configuration is unavailable.").into_response();
+        }
+    };
     let mut pairing_valid = next_config.mobile.pairing.as_ref().is_some_and(pairing_matches);
     if !pairing_valid {
-        let disk_config = config::load();
-        if disk_config.mobile.enabled
+        let allow_disk_check = state
+            .last_disk_pair_check
+            .lock()
+            .ok()
+            .is_some_and(|mut slot| {
+                if slot.is_some_and(|when| when.elapsed() < PAIR_DISK_FALLBACK_COOLDOWN) {
+                    false
+                } else {
+                    *slot = Some(Instant::now());
+                    true
+                }
+            });
+        if allow_disk_check
+            && let Ok(Ok(disk_config)) = tokio::task::spawn_blocking(config::try_load).await
+            && disk_config.mobile.enabled
             && disk_config.mobile.pairing.as_ref().is_some_and(pairing_matches)
         {
             next_config.mobile.pairing = disk_config.mobile.pairing;
@@ -346,10 +432,17 @@ async fn pair(
         }
     }
     if !pairing_valid {
+        if let Ok(mut slot) = state.last_pair_failure.lock() {
+            *slot = Some(Instant::now());
+        }
         return unauthorized();
     }
     next_config.mobile.devices.retain(|device| device_is_active(device, now));
     deduplicate_devices(&mut next_config.mobile.devices);
+    // Match an existing device only via the active multi-route pairing's
+    // `device_id` or the phone's stable `installation_id`. Never fall back to
+    // name-only matching so one physical device or anonymous browser cannot
+    // hijack or merge into another device's session.
     let device_id = next_config
         .mobile
         .pairing
@@ -364,15 +457,6 @@ async fn pair(
                     .find(|device| device.installation_id.as_ref() == Some(installation_id))
                     .map(|device| device.id.clone())
             })
-        })
-        .or_else(|| {
-            next_config
-                .mobile
-                .devices
-                .iter()
-                .filter(|device| device.installation_id.is_none() && device.name.eq_ignore_ascii_case(&device_name))
-                .max_by_key(|device| device.last_seen_at.unwrap_or(device.created_at))
-                .map(|device| device.id.clone())
         })
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(pairing) = next_config.mobile.pairing.as_mut() {
@@ -404,15 +488,26 @@ async fn pair(
             last_seen_at: Some(now),
         });
     }
-    if state.persist_config && config::save(&next_config).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "Could not save the paired device.").into_response();
+    if state.persist_config {
+        let to_save = next_config.clone();
+        let saved = tokio::task::spawn_blocking(move || config::save(&to_save))
+            .await
+            .map_err(|_| std::io::Error::other("config save task failed"))
+            .and_then(|res| res);
+        if saved.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Could not save the paired device.").into_response();
+        }
     }
-    *current_config = next_config;
-    drop(current_config);
+    if let Ok(mut current_config) = state.config.lock() {
+        *current_config = next_config;
+    } else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Desktop configuration is unavailable.").into_response();
+    }
     let _ = state.tx.send(WorkerCommand::MobileDeviceListChanged);
 
-    let cookie_path = normalized_cookie_path(query.path.as_deref());
-    let secure = if forwarded_over_https(&headers) { "; Secure" } else { "" };
+    let https = forwarded_over_https(&headers);
+    let cookie_path = normalized_cookie_path_for_request(query.path.as_deref(), prefixed, https);
+    let secure = if https { "; Secure" } else { "" };
     let cookie = format!(
         "{COOKIE_NAME}={session_token}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={SESSION_COOKIE_MAX_AGE_SECONDS}{secure}"
     );
@@ -493,7 +588,50 @@ async fn api_health(State(state): State<MobileServerState>, headers: HeaderMap) 
     response
 }
 
+fn same_origin_post(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get(&SEC_FETCH_SITE).and_then(|v| v.to_str().ok())
+        && !matches!(site.trim().to_ascii_lowercase().as_str(), "same-origin" | "none")
+    {
+        return false;
+    }
+    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        let Ok(parsed) = url::Url::parse(origin.trim()) else {
+            return false;
+        };
+        let Some(origin_host) = parsed.host_str() else {
+            return false;
+        };
+        let origin_authority = match parsed.port() {
+            Some(port) => format!("{origin_host}:{port}"),
+            None => origin_host.to_string(),
+        };
+        let expected_host = headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(HOST))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        if let Some(expected) = expected_host
+            && !origin_authority.eq_ignore_ascii_case(expected)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn forbidden_csrf() -> Response {
+    let mut response = (StatusCode::FORBIDDEN, "Cross-origin request rejected.").into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    insert_security_headers(response.headers_mut());
+    response
+}
+
 async fn api_refresh(State(state): State<MobileServerState>, headers: HeaderMap) -> Response {
+    if !same_origin_post(&headers) {
+        return forbidden_csrf();
+    }
     if !authorized(&headers, &state.config, &state.tx, state.persist_config) {
         return unauthorized();
     }
@@ -527,6 +665,9 @@ async fn api_refresh(State(state): State<MobileServerState>, headers: HeaderMap)
 }
 
 async fn api_refresh_if_stale(State(state): State<MobileServerState>, headers: HeaderMap) -> Response {
+    if !same_origin_post(&headers) {
+        return forbidden_csrf();
+    }
     if !authorized(&headers, &state.config, &state.tx, state.persist_config) {
         return unauthorized();
     }
@@ -546,14 +687,17 @@ async fn api_reset_credit(
     headers: HeaderMap,
     Json(payload): Json<ResetCreditRequest>,
 ) -> Response {
+    if !same_origin_post(&headers) {
+        return forbidden_csrf();
+    }
     if !authorized(&headers, &state.config, &state.tx, state.persist_config) {
         return unauthorized();
     }
-    let allowed = state
+    let (allowed, configured_codex) = state
         .config
         .lock()
-        .map(|cfg| cfg.mobile.allow_banked_reset && cfg.show_banked_resets)
-        .unwrap_or(false);
+        .map(|cfg| (cfg.mobile.allow_banked_reset && cfg.show_banked_resets, cfg.codex_executable.clone()))
+        .unwrap_or((false, None));
     if !allowed {
         let mut response = (
             StatusCode::FORBIDDEN,
@@ -580,43 +724,40 @@ async fn api_reset_credit(
     }
 
     let credit_id = payload.credit_id.trim().to_string();
-    let valid = state
-        .accounts
-        .lock()
-        .ok()
-        .and_then(|records| {
-            let record = records
-                .iter()
-                .find(|record| record.enabled && record.id == payload.account_id)?;
-            if record.provider_id != crate::providers::OPENAI {
-                return None;
-            }
-            let snapshot = record.snapshot.as_ref()?;
-            let available: Vec<_> = snapshot
-                .reset_credits
-                .iter()
-                .filter(|credit| {
-                    credit
-                        .status
-                        .as_deref()
-                        .map(|status| status == "available")
-                        .unwrap_or(true)
-                })
-                .collect();
-            let total = snapshot.reset_available_count.max(available.len() as u32);
-            if total == 0 {
-                return None;
-            }
-            if credit_id.is_empty() || credit_id == "__next__" {
-                return Some(());
-            }
-            available
-                .iter()
-                .any(|credit| credit.id.as_deref() == Some(credit_id.as_str()))
-                .then_some(())
-        })
-        .is_some();
-    if !valid {
+    let matched_account_id = state.accounts.lock().ok().and_then(|records| {
+        let record = records.iter().find(|record| {
+            record.enabled
+                && (opaque_id(&record.id) == payload.account_id
+                    || record.id == payload.account_id)
+        })?;
+        if record.provider_id != crate::providers::OPENAI {
+            return None;
+        }
+        let snapshot = record.snapshot.as_ref()?;
+        let available: Vec<_> = snapshot
+            .reset_credits
+            .iter()
+            .filter(|credit| {
+                credit
+                    .status
+                    .as_deref()
+                    .map(|status| status == "available")
+                    .unwrap_or(true)
+            })
+            .collect();
+        let total = snapshot.reset_available_count.max(available.len() as u32);
+        if total == 0 {
+            return None;
+        }
+        if credit_id.is_empty() || credit_id == "__next__" {
+            return Some(record.id.clone());
+        }
+        available
+            .iter()
+            .any(|credit| credit.id.as_deref() == Some(credit_id.as_str()))
+            .then(|| record.id.clone())
+    });
+    let Some(real_account_id) = matched_account_id else {
         let mut response = (
             StatusCode::BAD_REQUEST,
             "No matching banked reset credit is available for this account.",
@@ -627,12 +768,41 @@ async fn api_reset_credit(
             .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         insert_security_headers(response.headers_mut());
         return response;
+    };
+
+    if state.persist_config && crate::codex::locate_codex(configured_codex.as_deref()).is_err() {
+        let mut response = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Codex CLI is not available on the desktop.",
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        insert_security_headers(response.headers_mut());
+        return response;
+    }
+
+    if let Ok(mut last_dispatch) = state.last_reset_dispatch.lock() {
+        if last_dispatch.is_some_and(|when| when.elapsed() < RESET_DISPATCH_COOLDOWN) {
+            let mut response = (
+                StatusCode::CONFLICT,
+                "A rate-limit reset is already in progress.",
+            )
+                .into_response();
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            insert_security_headers(response.headers_mut());
+            return response;
+        }
+        *last_dispatch = Some(Instant::now());
     }
 
     if state
         .tx
         .send(WorkerCommand::ConsumeReset {
-            account_id: payload.account_id,
+            account_id: real_account_id,
             credit_id,
         })
         .is_err()
@@ -652,6 +822,11 @@ fn forwarded_over_https(headers: &HeaderMap) -> bool {
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("https"))
+}
+
+fn opaque_id(raw: &str) -> String {
+    let hex = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    hex[..24].to_string()
 }
 
 fn mobile_account(
@@ -711,7 +886,7 @@ fn mobile_account(
     }
     MobileAccount {
         key,
-        id: account.id,
+        id: opaque_id(&account.id),
         provider_id: crate::cliproxyapi::native_provider(&account.provider_id).into(),
         masked_display_name: crate::ui_model::mask_account_name(&account.display_name),
         display_name: account.display_name,
@@ -719,6 +894,7 @@ fn mobile_account(
         masked_email: crate::ui_model::mask_email(&email),
         email,
         plan_name: (!plan_name.is_empty()).then_some(plan_name),
+        bucket_name: snapshot.bucket_name,
         pin_short: account.pin_short,
         expanded: account.expanded,
         error: account.last_error,
@@ -754,7 +930,7 @@ fn mobile_groups(accounts: &[AccountRecord], config: &AppConfig) -> (Vec<MobileG
         if row.has_usage { pools.push(pool(&row.long_label, &row.long_percent_text, &row.long_segments)); }
         if row.has_short_limit { pools.push(pool(&row.short_label, &row.short_percent_text, &row.short_segments)); }
         pools.extend(row.detail_limits.iter().map(|limit| pool(&limit.label, &limit.percent_text, &limit.segments)));
-        Some(MobileGroup { key, member_keys, account_count: row.email.to_string(), expanded: row.expanded,
+        Some(MobileGroup { id: opaque_id(row.id.as_str()), key, member_keys, account_count: row.email.to_string(), expanded: row.expanded,
             error: row.has_error.then(|| row.error_text.into()), pools })
     }).collect();
     (groups, hidden)
@@ -766,20 +942,19 @@ fn authorized(
     tx: &UnboundedSender<WorkerCommand>,
     persist_config: bool,
 ) -> bool {
-    let Some(token) = headers
+    let supplied_hashes: Vec<String> = headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .find_map(|cookies| {
-            cookies.split(';').find_map(|cookie| {
-                let (name, value) = cookie.trim().split_once('=')?;
-                (name == COOKIE_NAME).then_some(value.to_string())
-            })
+        .flat_map(|cookies| cookies.split(';'))
+        .filter_map(|cookie| {
+            let (name, value) = cookie.trim().split_once('=')?;
+            (name == COOKIE_NAME && !value.is_empty()).then(|| hash_token(value))
         })
-    else {
+        .collect();
+    if supplied_hashes.is_empty() {
         return false;
-    };
-    let supplied_hash = hash_token(&token);
+    }
     let now = chrono::Utc::now().timestamp();
     let Ok(mut config) = config.lock() else { return false; };
     let mut last_seen_changed = false;
@@ -787,7 +962,11 @@ fn authorized(
             device_is_active(device, now)
                 && std::iter::once(&device.token_hash)
                     .chain(device.additional_token_hashes.iter())
-                    .any(|expected| constant_time_eq(expected.as_bytes(), supplied_hash.as_bytes()))
+                    .any(|expected| {
+                        supplied_hashes
+                            .iter()
+                            .any(|supplied| constant_time_eq(expected.as_bytes(), supplied.as_bytes()))
+                    })
         }) {
         if device.last_seen_at.is_none_or(|last_seen| now - last_seen >= 60) {
             device.last_seen_at = Some(now);
@@ -924,6 +1103,21 @@ fn normalized_installation_id(value: Option<&str>) -> Option<String> {
         .then(|| value.to_ascii_lowercase())
 }
 
+fn normalized_cookie_path_for_request(
+    value: Option<&str>,
+    prefixed: bool,
+    https: bool,
+) -> String {
+    if prefixed {
+        return "/agents-usage/".into();
+    }
+    let normalized = normalized_cookie_path(value);
+    if https && normalized == "/" && value.is_none() {
+        return "/agents-usage/".into();
+    }
+    normalized
+}
+
 fn normalized_cookie_path(value: Option<&str>) -> String {
     let Some(path) = value else { return "/".into(); };
     if !path.starts_with('/')
@@ -973,6 +1167,28 @@ fn insert_security_headers(headers: &mut HeaderMap) {
         PERMISSIONS_POLICY,
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
+}
+
+fn static_response_etag(
+    headers: &HeaderMap,
+    body: &'static [u8],
+    content_type: &'static str,
+    cache_control: &'static str,
+) -> Response {
+    if headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|etag| etag.trim() == ASSET_ETAG)
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response.headers_mut().insert(ETAG, HeaderValue::from_static(ASSET_ETAG));
+        response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        insert_security_headers(response.headers_mut());
+        return response;
+    }
+    let mut response = static_response(body, content_type, cache_control);
+    response.headers_mut().insert(ETAG, HeaderValue::from_static(ASSET_ETAG));
+    response
 }
 
 fn static_response(
@@ -1286,6 +1502,10 @@ mod tests {
             tx,
             persist_config: false,
             last_forced_refresh: Arc::new(Mutex::new(None)),
+            last_pair_failure: Arc::new(Mutex::new(None)),
+            last_disk_pair_check: Arc::new(Mutex::new(None)),
+            last_reset_dispatch: Arc::new(Mutex::new(None)),
+            pair_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
 
         let shell = app
@@ -1296,8 +1516,9 @@ mod tests {
         assert_eq!(shell.status(), StatusCode::OK);
         assert_eq!(
             shell.headers().get(CACHE_CONTROL).unwrap(),
-            "private, max-age=3600"
+            "private, no-cache"
         );
+        assert!(shell.headers().get(super::ETAG).is_some());
 
         let unauthenticated = app
             .clone()
@@ -1389,6 +1610,7 @@ mod tests {
         assert!(!state_body.contains("token_hash"));
         assert!(!state_body.contains("codex_executable"));
         assert!(!state_body.contains("additional_codex_homes"));
+        assert!(!state_body.contains("openai:test"), "local desktop account IDs/paths must not leak to mobile");
         assert!(state_body.contains("\"always_show_reset_counter\":true"));
         assert!(state_body.contains("\"show_banked_resets\":true"));
         assert!(!state_body.contains("pin_short_global"));
@@ -1451,14 +1673,15 @@ mod tests {
         assert_eq!(rate_limited.headers().get(RETRY_AFTER).unwrap(), "2");
 
         // Banked reset redemption from phone is forbidden until enabled in desktop settings.
-        let reset_body = r#"{"account_id":"openai:test","credit_id":"credit-1"}"#;
+        let opaque = super::opaque_id("openai:test");
+        let reset_body = format!(r#"{{"account_id":"{opaque}","credit_id":"credit-1"}}"#);
         let reset_forbidden = app
             .clone()
             .oneshot(
                 Request::post("/agents-usage/api/reset-credit")
                     .header("cookie", cookie)
                     .header("content-type", "application/json")
-                    .body(Body::from(reset_body))
+                    .body(Body::from(reset_body.clone()))
                     .unwrap(),
             )
             .await
@@ -1473,7 +1696,7 @@ mod tests {
                 Request::post("/agents-usage/api/reset-credit")
                     .header("cookie", cookie)
                     .header("content-type", "application/json")
-                    .body(Body::from(reset_body))
+                    .body(Body::from(reset_body.clone()))
                     .unwrap(),
             )
             .await
@@ -1498,6 +1721,55 @@ mod tests {
             Some(WorkerCommand::ConsumeReset { account_id, credit_id })
                 if account_id == "openai:test" && credit_id == "credit-1"
         ));
+
+        // Cross-origin POSTs must be rejected with 403.
+        let csrf = app
+            .clone()
+            .oneshot(
+                Request::post("/agents-usage/api/refresh")
+                    .header("cookie", cookie)
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+        // Trailing-slash redirect on /agents-usage.
+        let redirect = app
+            .clone()
+            .oneshot(Request::get("/agents-usage").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(redirect.headers().get(super::LOCATION).unwrap(), "/agents-usage/");
+
+        // Multiple cookies with the same name must still authorize if any matches.
+        let multi_cookie = app
+            .clone()
+            .oneshot(
+                Request::get("/agents-usage/api/health")
+                    .header("cookie", format!("agents_usage_mobile=stale_bad_token; {cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi_cookie.status(), StatusCode::NO_CONTENT);
+
+        // ETag conditional request returns 304 Not Modified.
+        let not_modified = app
+            .clone()
+            .oneshot(
+                Request::get("/")
+                    .header(super::IF_NONE_MATCH, super::ASSET_ETAG)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
 
         let reused = app
             .oneshot(Request::get(&uri).body(Body::empty()).unwrap())

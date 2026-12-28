@@ -6,7 +6,11 @@ $Version = $VersionLine.Matches[0].Groups[1].Value
 $Binary = if ($args.Count -gt 0) { (Resolve-Path $args[0]).Path } else { Join-Path $Root "target\release\agents-usage.exe" }
 $Dist = Join-Path $Root "dist\packages"
 $Stage = Join-Path $Root "dist\.windows-package-work\Agents Usage"
-$Archive = Join-Path $Dist "Agents_Usage-$Version-windows-x86_64.zip"
+$Arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()) {
+  "arm64" { "aarch64" }
+  default { "x86_64" }
+}
+$Archive = Join-Path $Dist "Agents_Usage-$Version-windows-$Arch.zip"
 
 if (-not (Test-Path $Binary -PathType Leaf)) { throw "Missing executable: $Binary" }
 Remove-Item (Split-Path $Stage) -Recurse -Force -ErrorAction SilentlyContinue

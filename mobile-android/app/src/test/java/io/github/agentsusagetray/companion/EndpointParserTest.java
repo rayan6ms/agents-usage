@@ -74,8 +74,21 @@ public class EndpointParserTest {
         assertThrows(IllegalArgumentException.class,
                 () -> EndpointParser.parse("http://8.8.8.8/pair?token=" + TOKEN));
         assertThrows(IllegalArgumentException.class,
+                () -> EndpointParser.parse("http://010.8.8.8:3765/pair?token=" + TOKEN));
+        assertThrows(IllegalArgumentException.class,
+                () -> EndpointParser.parse("http://172.016.0.1:3765/pair?token=" + TOKEN));
+        assertThrows(IllegalArgumentException.class,
                 () -> EndpointParser.parse("https://example.com/not-pairing?token=" + TOKEN));
         assertThrows(IllegalArgumentException.class,
                 () -> EndpointParser.parse("https://example.com/pair?token=short"));
+    }
+
+    @Test
+    public void rejectsPathTraversalInBelongsToBase() {
+        String base = "https://desktop.example.ts.net/agents-usage/";
+        assertFalse(EndpointParser.belongsToBase("https://desktop.example.ts.net/agents-usage/../other/", base));
+        assertFalse(EndpointParser.belongsToBase("https://desktop.example.ts.net/agents-usage/%2e%2e/other/", base));
+        assertFalse(EndpointParser.belongsToBase("https://desktop.example.ts.net/agents-usage//other/", base));
+        assertTrue(EndpointParser.belongsToBase("https://desktop.example.ts.net/agents-usage/api/state", base));
     }
 }

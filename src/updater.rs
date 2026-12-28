@@ -10,10 +10,9 @@ use std::time::Duration;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/rayan6ms/agents-usage/releases/latest";
-const DOWNLOAD_URL_PREFIX: &str =
-    "https://github.com/rayan6ms/agents-usage/releases/download/";
-const RELEASE_PAGE_PREFIX: &str =
-    "https://github.com/rayan6ms/agents-usage/releases/";
+const TRUSTED_HOST: &str = "github.com";
+const DOWNLOAD_PATH_PREFIX: &str = "/rayan6ms/agents-usage/releases/download/";
+const RELEASE_PAGE_PATH_PREFIX: &str = "/rayan6ms/agents-usage/releases/";
 pub const DAILY_CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -160,6 +159,38 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
+fn is_trusted_github_url(raw: &str, required_path_prefix: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.to_ascii_lowercase().contains("%2e")
+        || trimmed.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'&' | b'|' | b'^' | b'%' | b'<' | b'>' | b'"' | b'\'' | b'`' | b';')
+        })
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case(TRUSTED_HOST))
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.path().starts_with(required_path_prefix)
+}
+
+fn is_trusted_release_url(raw: &str) -> bool {
+    is_trusted_github_url(raw, RELEASE_PAGE_PATH_PREFIX)
+}
+
+fn is_trusted_download_url(raw: &str) -> bool {
+    is_trusted_github_url(raw, DOWNLOAD_PATH_PREFIX)
+}
+
 pub fn detect_install_mode() -> InstallMode {
     let Ok(exe) = std::env::current_exe() else {
         return InstallMode::ExternalPackageManager;
@@ -171,11 +202,14 @@ pub fn detect_install_mode() -> InstallMode {
         if std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists() {
             return InstallMode::ExternalPackageManager;
         }
-        if let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from)
-            && appimage.is_file()
-            && appimage.parent().is_some_and(dir_is_writable)
-        {
-            return InstallMode::LinuxAppImage(appimage);
+        // When launched from an AppImage (including `--appimage-extract-and-run`
+        // where `exe` lives in a writable /tmp directory), never fall through to
+        // `LinuxTarball` and overwrite an ephemeral extracted binary.
+        if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            if appimage.is_file() && appimage.parent().is_some_and(dir_is_writable) {
+                return InstallMode::LinuxAppImage(appimage);
+            }
+            return InstallMode::ExternalPackageManager;
         }
         if exe.parent().is_some_and(dir_is_writable) {
             return InstallMode::LinuxTarball(exe);
@@ -264,13 +298,13 @@ fn parse_release_update(
     if !is_newer_version(&version, current_version) {
         return Ok(None);
     }
-    if !release.html_url.starts_with(RELEASE_PAGE_PREFIX) {
+    if !is_trusted_release_url(&release.html_url) {
         return Err("Release URL did not match the official repository.".into());
     }
     let wanted_asset = expected_asset_name(&version, mode);
     let matched_asset = wanted_asset.as_deref().and_then(|wanted| {
         release.assets.iter().find(|asset| {
-            asset.name == wanted && asset.browser_download_url.starts_with(DOWNLOAD_URL_PREFIX)
+            asset.name == wanted && is_trusted_download_url(&asset.browser_download_url)
         })
     });
     Ok(Some(UpdateInfo {
@@ -357,14 +391,27 @@ pub async fn install_update(info: &UpdateInfo) -> Result<InstallOutcome, String>
         return Ok(InstallOutcome::OpenedReleasePage);
     }
 
-    let Some(asset_url) = info.asset_url.as_deref() else {
-        open_release_url(&info.release_url)?;
+    // If the cached UpdateInfo was fetched under a different install format
+    // (e.g. switching between AppImage, tarball, or DEB/RPM within 24h), refresh
+    // release metadata for the current mode instead of downloading the wrong asset.
+    let expected_name = expected_asset_name(&info.version, &mode);
+    let effective = if info.asset_name != expected_name {
+        match check_for_update(true).await? {
+            Some(fresh) => fresh,
+            None => return Err("This installation is already up to date.".into()),
+        }
+    } else {
+        info.clone()
+    };
+
+    let Some(asset_url) = effective.asset_url.as_deref() else {
+        open_release_url(&effective.release_url)?;
         return Ok(InstallOutcome::OpenedReleasePage);
     };
-    if !asset_url.starts_with(DOWNLOAD_URL_PREFIX) {
+    if !is_trusted_download_url(asset_url) {
         return Err("Refusing to download update from an untrusted URL.".into());
     }
-    let Some(expected_sha256) = info.asset_sha256.as_deref() else {
+    let Some(expected_sha256) = effective.asset_sha256.as_deref() else {
         return Err("Release asset is missing a verified SHA-256 digest.".into());
     };
 
@@ -460,7 +507,7 @@ fn install_linux_tarball(payload: &[u8], exe_path: &Path) -> Result<PathBuf, Str
 
     let mut archive = Archive::new(GzDecoder::new(payload));
     let mut binary_bytes: Option<Vec<u8>> = None;
-    let mut extension_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut extension_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
     let entries = archive
         .entries()
@@ -496,21 +543,24 @@ fn install_linux_tarball(payload: &[u8], exe_path: &Path) -> Result<PathBuf, Str
                 return Err("Extracted binary exceeded size limit.".into());
             }
             binary_bytes = Some(buf);
-        } else if parts.len() == 6
+        } else if parts.len() >= 6
             && parts[1] == "share"
             && parts[2] == "gnome-shell"
             && parts[3] == "extensions"
             && parts[4] == "agents-usage@local"
-            && !parts[5].is_empty()
-            && !parts[5].contains('/')
+            && parts[5..].iter().all(|part| !part.is_empty() && !part.contains('/') && *part != "." && *part != "..")
         {
+            let mut rel = PathBuf::new();
+            for part in &parts[5..] {
+                rel.push(part);
+            }
             let mut buf = Vec::new();
             entry
                 .take(512 * 1024 + 1)
                 .read_to_end(&mut buf)
                 .map_err(|error| format!("Could not extract extension file: {error}"))?;
             if buf.len() <= 512 * 1024 {
-                extension_files.push((parts[5].to_string(), buf));
+                extension_files.push((rel, buf));
             }
         }
     }
@@ -523,7 +573,7 @@ fn install_linux_tarball(payload: &[u8], exe_path: &Path) -> Result<PathBuf, Str
 }
 
 #[cfg(target_os = "linux")]
-fn update_gnome_extension_if_installed(files: &[(String, Vec<u8>)]) {
+fn update_gnome_extension_if_installed(files: &[(PathBuf, Vec<u8>)]) {
     let Some(home) = crate::discovery::user_home() else {
         return;
     };
@@ -537,7 +587,7 @@ fn update_gnome_extension_if_installed(files: &[(String, Vec<u8>)]) {
     if !existing_meta.is_file() {
         return;
     }
-    let Some((_, new_meta_bytes)) = files.iter().find(|(name, _)| name == "metadata.json") else {
+    let Some((_, new_meta_bytes)) = files.iter().find(|(rel, _)| rel == Path::new("metadata.json")) else {
         return;
     };
     let extract_version = |bytes: &[u8]| -> Option<u64> {
@@ -560,8 +610,15 @@ fn update_gnome_extension_if_installed(files: &[(String, Vec<u8>)]) {
     if fs::create_dir_all(&stage).is_err() {
         return;
     }
-    for (name, bytes) in files {
-        if fs::write(stage.join(name), bytes).is_err() {
+    for (rel, bytes) in files {
+        let dest = stage.join(rel);
+        if let Some(parent) = dest.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            let _ = fs::remove_dir_all(&stage);
+            return;
+        }
+        if fs::write(&dest, bytes).is_err() {
             let _ = fs::remove_dir_all(&stage);
             return;
         }
@@ -578,27 +635,53 @@ fn update_gnome_extension_if_installed(files: &[(String, Vec<u8>)]) {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+struct StageDirGuard(PathBuf);
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system32_binary(name: &str) -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join(name)
+}
+
 #[cfg(target_os = "windows")]
 fn install_windows_portable(payload: &[u8], exe_path: &Path) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt as _;
     let parent = exe_path
         .parent()
         .ok_or_else(|| "Target executable has no parent directory.".to_string())?;
     let stage = std::env::temp_dir().join(format!("agents-usage-update-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&stage).map_err(|e| format!("Could not create staging dir: {e}"))?;
+    let _stage_guard = StageDirGuard(stage.clone());
     let zip_path = stage.join("update.zip");
     fs::write(&zip_path, payload).map_err(|e| format!("Could not write update archive: {e}"))?;
     let extract_dir = stage.join("extracted");
     fs::create_dir_all(&extract_dir).map_err(|e| format!("Could not create extract dir: {e}"))?;
 
-    let status = std::process::Command::new("tar.exe")
+    let tar_exe = windows_system32_binary("tar.exe");
+    let status = std::process::Command::new(&tar_exe)
         .args(["-xf"])
         .arg(&zip_path)
         .arg("-C")
         .arg(&extract_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
         .status()
         .map_err(|e| format!("Could not extract Windows update archive: {e}"))?;
     if !status.success() {
-        let _ = fs::remove_dir_all(&stage);
         return Err("Could not unpack Windows update archive.".into());
     }
 
@@ -606,7 +689,6 @@ fn install_windows_portable(payload: &[u8], exe_path: &Path) -> Result<PathBuf, 
     let header = fs::read(&extracted_exe)
         .map_err(|_| "Windows update archive is missing agents-usage.exe.".to_string())?;
     if header.len() < 2 || &header[0..2] != b"MZ" {
-        let _ = fs::remove_dir_all(&stage);
         return Err("Extracted Windows update is not a valid executable.".into());
     }
 
@@ -614,10 +696,8 @@ fn install_windows_portable(payload: &[u8], exe_path: &Path) -> Result<PathBuf, 
     let backup_exe = exe_path.with_extension("exe.old");
     let _ = fs::remove_file(&backup_exe);
     if let Err(error) = fs::write(&staged_exe, &header) {
-        let _ = fs::remove_dir_all(&stage);
         return Err(format!("Could not stage updated executable: {error}"));
     }
-    let _ = fs::remove_dir_all(&stage);
 
     if let Err(error) = fs::rename(exe_path, &backup_exe) {
         let _ = fs::remove_file(&staged_exe);
@@ -646,6 +726,7 @@ fn install_macos_app(
         uuid::Uuid::new_v4()
     ));
     fs::create_dir_all(&stage).map_err(|e| format!("Could not create staging dir: {e}"))?;
+    let _stage_guard = StageDirGuard(stage.clone());
     let zip_path = stage.join("update.zip");
     fs::write(&zip_path, payload).map_err(|e| format!("Could not write update archive: {e}"))?;
 
@@ -656,14 +737,12 @@ fn install_macos_app(
         .status()
         .map_err(|e| format!("Could not extract macOS update archive: {e}"))?;
     if !status.success() {
-        let _ = fs::remove_dir_all(&stage);
         return Err("Could not unpack macOS update archive.".into());
     }
 
     let extracted_app = stage.join("Agents Usage.app");
     let extracted_exe = extracted_app.join("Contents/MacOS/agents-usage");
     if !extracted_exe.is_file() {
-        let _ = fs::remove_dir_all(&stage);
         return Err("macOS update archive is missing Agents Usage.app.".into());
     }
 
@@ -673,21 +752,18 @@ fn install_macos_app(
         uuid::Uuid::new_v4()
     ));
     if let Err(error) = fs::rename(bundle_path, &backup_app) {
-        let _ = fs::remove_dir_all(&stage);
         return Err(format!("Could not replace Agents Usage.app: {error}"));
     }
     if let Err(error) = fs::rename(&extracted_app, bundle_path) {
         let _ = fs::rename(&backup_app, bundle_path);
-        let _ = fs::remove_dir_all(&stage);
         return Err(format!("Could not move updated app bundle into place: {error}"));
     }
     let _ = fs::remove_dir_all(&backup_app);
-    let _ = fs::remove_dir_all(&stage);
     Ok(exe_path.to_path_buf())
 }
 
 fn open_release_url(url: &str) -> Result<(), String> {
-    if !url.starts_with(RELEASE_PAGE_PREFIX) {
+    if !is_trusted_release_url(url) {
         return Err("Release URL did not match the official repository.".into());
     }
     #[cfg(target_os = "linux")]
@@ -704,8 +780,10 @@ fn open_release_url(url: &str) -> Result<(), String> {
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        use std::os::windows::process::CommandExt as _;
+        let mut c = std::process::Command::new(windows_system32_binary("rundll32.exe"));
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c.creation_flags(0x0800_0000);
         c
     };
     cmd.stdin(std::process::Stdio::null())
@@ -720,7 +798,14 @@ pub fn cleanup_old_binary() {
     #[cfg(target_os = "windows")]
     if let Ok(exe) = std::env::current_exe() {
         let backup = exe.with_extension("exe.old");
-        let _ = fs::remove_file(backup);
+        if backup.exists() {
+            for _ in 0..5 {
+                if fs::remove_file(&backup).is_ok() || !backup.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 }
 
@@ -851,6 +936,20 @@ mod tests {
             "assets": []
         });
         assert!(parse_release_update(spoofed.to_string().as_bytes(), "0.5.10", &mode).is_err());
+
+        // Path traversal and shell metacharacters in release/download URLs are rejected.
+        assert!(!is_trusted_release_url(
+            "https://github.com/rayan6ms/agents-usage/releases/../../other/repo/releases/tag/v1"
+        ));
+        assert!(!is_trusted_release_url(
+            "https://github.com/rayan6ms/agents-usage/releases/tag/v0.6.0&calc.exe"
+        ));
+        assert!(!is_trusted_download_url(
+            "https://github.com/rayan6ms/agents-usage/releases/download/../../evil/repo/releases/download/v1/x"
+        ));
+        assert!(is_trusted_release_url(
+            "https://github.com/rayan6ms/agents-usage/releases/tag/v0.6.0"
+        ));
     }
 
     #[test]

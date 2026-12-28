@@ -39,6 +39,29 @@ fn needs_cli_config(value: &toml::Value) -> bool {
     }
 }
 
+fn value_uses_keyring_store(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Table(table) => table.iter().any(|(key, value)| {
+            (key == "cli_auth_credentials_store" && value.as_str().is_some_and(|v| v != "file"))
+                || value_uses_keyring_store(value)
+        }),
+        toml::Value::Array(values) => values.iter().any(value_uses_keyring_store),
+        _ => false,
+    }
+}
+
+pub(crate) fn uses_keyring_store(home: &Path) -> bool {
+    let config = home.join("config.toml");
+    let Ok(bytes) = read_bounded(&config) else { return false; };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return false; };
+    let Ok(value) = toml::from_str::<toml::Value>(text) else { return false; };
+    value_uses_keyring_store(&value)
+}
+
+fn header_safe(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
 fn file_auth(home: &Path) -> Option<Auth> {
     let config = home.join("config.toml");
     if config.exists() {
@@ -52,15 +75,30 @@ fn file_auth(home: &Path) -> Option<Auth> {
     let tokens = value.get("tokens")?;
     let access_token = tokens.get("access_token")?.as_str()?.to_string();
     let account_id = tokens.get("account_id")?.as_str()?.to_string();
-    if access_token.is_empty() || account_id.is_empty() { return None; }
-    let token = tokens.get("id_token")?.as_str()?.split('.').nth(1)?;
+    if !header_safe(&access_token) || !header_safe(&account_id) { return None; }
+    let token = tokens.get("id_token")?.as_str()?.split('.').nth(1)?.trim_end_matches('=');
     let claims: Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token).ok()?).ok()?;
     let account_claims = claims.get("https://api.openai.com/auth");
     if account_claims.and_then(|v| v.get("chatgpt_account_is_fedramp")).and_then(Value::as_bool) == Some(true) { return None; }
-    let email = claims.get("email").or_else(|| claims.pointer("/https:~1~1api.openai.com~1profile/email"))?
-        .as_str()?.trim().to_ascii_lowercase();
-    if email.is_empty() { return None; }
-    let plan = account_claims.and_then(|v| v.get("chatgpt_plan_type")).and_then(Value::as_str).map(str::to_string);
+    let email = claims
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            claims
+                .pointer("/https:~1~1api.openai.com~1profile/email")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })?
+        .to_ascii_lowercase();
+    let plan = account_claims
+        .and_then(|v| v.get("chatgpt_plan_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     Some(Auth { access_token, account_id, email, plan })
 }
 
@@ -113,9 +151,15 @@ async fn bounded_json(mut response: reqwest::Response) -> Result<Value, CodexErr
 
 async fn read_usage(client: &Client, auth: &Auth, backend: &str) -> Result<Option<UsageSnapshot>, CodexError> {
     let response = get(client, auth, format!("{backend}/wham/usage")).send().await?;
-    // Let the CLI recover its own sign-in. Network/server errors and 429s do
-    // not start a heavyweight helper for the same failing request.
-    if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) { return Ok(None); }
+    // Let the CLI recover its own sign-in or handle endpoint/redirect changes.
+    // Network/server errors and 429s do not start a heavyweight helper for the
+    // same failing request.
+    let status = response.status();
+    if status.is_redirection()
+        || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST)
+    {
+        return Ok(None);
+    }
     let value = bounded_json(response.error_for_status()?).await?;
     if value.get("account_id").and_then(Value::as_str).is_some_and(|id| id != auth.account_id) {
         return Err(CodexError::Protocol("Codex quota response did not match the signed-in account".into()));
@@ -153,13 +197,27 @@ fn normalize_usage(auth: &Auth, value: &Value) -> Option<UsageSnapshot> {
     // controls, and the stored/mobile snapshot keep their current behavior.
     let window = |name: &str| value.get("rate_limit").and_then(|limit| limit.get(name)).and_then(|window| {
         let used = window.get("used_percent")?.as_f64().filter(|v| v.is_finite())?;
-        Some(json!({"usedPercent":used,"windowDurationMins":window.get("limit_window_seconds").and_then(Value::as_u64).map(|s| s / 60),
+        let duration_mins = window
+            .get("limit_window_seconds")
+            .and_then(Value::as_u64)
+            .map(|s| s / 60)
+            .filter(|&m| m > 0);
+        Some(json!({"usedPercent":used,"windowDurationMins":duration_mins,
             "resetsAt":crate::providers::timestamp(window.get("reset_at")).or_else(|| window.get("reset_after_seconds").and_then(Value::as_i64).map(|s| chrono::Utc::now().timestamp().saturating_add(s.max(0))))}))
     });
     let mut limits = credit_summary(value.get("rate_limit_reset_credits").unwrap_or(&Value::Null));
     limits["rateLimits"] = json!({"primary":window("primary_window"),"secondary":window("secondary_window")});
-    let account = json!({"account":{"email":auth.email,"planType":value.get("plan_type").and_then(Value::as_str).or(auth.plan.as_deref())}});
-    crate::codex::normalize_snapshot(account, limits).ok()
+    let response_plan = value
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let account = json!({"account":{"email":auth.email,"planType":response_plan.or(auth.plan.as_deref())}});
+    let mut snapshot = crate::codex::normalize_snapshot(account, limits).ok()?;
+    // Retain code-review and additional rate-limit pools when present, matching CLIProxyAPI.
+    let extra = crate::cliproxyapi::normalize_codex_extra_pools(value, chrono::Utc::now().timestamp());
+    snapshot.windows.extend(extra);
+    Some(snapshot)
 }
 
 #[cfg(test)]

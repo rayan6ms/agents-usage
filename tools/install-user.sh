@@ -31,7 +31,12 @@ mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR" "$EXT_ROOT"
 install -m 0755 "$BUNDLE/bin/agents-usage" "$BIN_DIR/agents-usage"
 install -m 0644 "$BUNDLE/share/icons/hicolor/scalable/apps/agents-usage.svg" "$ICON_DIR/agents-usage.svg"
 
-sed "s|@EXEC@|$BIN_DIR/agents-usage|g" \
+escape_sed() {
+  printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+EXEC_ESCAPED="$(escape_sed "$BIN_DIR/agents-usage")"
+
+sed "s|@EXEC@|$EXEC_ESCAPED|g" \
   "$BUNDLE/share/applications/agents-usage.desktop.in" \
   > "$APP_DIR/agents-usage.desktop"
 chmod 0644 "$APP_DIR/agents-usage.desktop"
@@ -84,7 +89,7 @@ fi
 AUTOSTART_FILE="$AUTOSTART_DIR/agents-usage.desktop"
 if $AUTOSTART || [[ -f "$AUTOSTART_FILE" ]]; then
   mkdir -p "$AUTOSTART_DIR"
-  sed "s|@EXEC@|$BIN_DIR/agents-usage|g" \
+  sed "s|@EXEC@|$EXEC_ESCAPED|g" \
     "$BUNDLE/share/applications/agents-usage-autostart.desktop.in" \
     > "$AUTOSTART_FILE"
   chmod 0644 "$AUTOSTART_FILE"

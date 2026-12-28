@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PACKAGE_DIR="${1:-$ROOT/dist/packages}"
+PACKAGE_DIR="$(cd "${1:-$ROOT/dist/packages}" && pwd)"
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in
@@ -34,8 +34,17 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   grep -q 'usr/share/gnome-shell/extensions/agents-usage@local/metadata.json$' <<<"$DEB_CONTENTS"
 else
   podman run --rm --volume "$DEB:/package.deb:ro,Z" \
-    docker.io/library/debian:bookworm-slim sh -c \
-    'dpkg-deb --info /package.deb >/dev/null && dpkg-deb --contents /package.deb > /tmp/package-contents && grep -q "usr/bin/agents-usage$" /tmp/package-contents'
+    --env EXPECTED_VERSION="$VERSION" \
+    --env EXPECTED_ARCH="$DEB_ARCH" \
+    docker.io/library/debian:bookworm-slim sh -c '
+      set -eu
+      dpkg-deb --info /package.deb >/dev/null
+      test "$(dpkg-deb --field /package.deb Version)" = "$EXPECTED_VERSION"
+      test "$(dpkg-deb --field /package.deb Architecture)" = "$EXPECTED_ARCH"
+      dpkg-deb --contents /package.deb > /tmp/package-contents
+      grep -q "usr/bin/agents-usage$" /tmp/package-contents
+      grep -q "usr/share/gnome-shell/extensions/agents-usage@local/metadata.json$" /tmp/package-contents
+    '
 fi
 
 VERIFY_WORK="$(mktemp -d "$PACKAGE_DIR/.verify.XXXXXX")"
@@ -56,6 +65,8 @@ flatpak repo \
   test -x squashfs-root/usr/libexec/agents-usage
   test -f squashfs-root/usr/share/metainfo/io.github.agentsusagetray.AgentsUsage.metainfo.xml
   test -f squashfs-root/usr/share/gnome-shell/extensions/agents-usage@local/metadata.json
+  test -f squashfs-root/usr/share/doc/agents-usage/LICENSE
+  test -f squashfs-root/usr/share/doc/agents-usage/THIRD_PARTY_ASSETS.md
   linked="$(LD_LIBRARY_PATH="$PWD/squashfs-root/usr/lib" ldd squashfs-root/usr/libexec/agents-usage)"
   ! grep -q 'not found' <<<"$linked"
 )

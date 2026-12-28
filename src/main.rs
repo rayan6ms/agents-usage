@@ -105,12 +105,20 @@ fn handle_mobile_command(arguments: &[std::ffi::OsString]) -> bool {
         return false;
     }
 
-    let mut config = config::load();
+    let mut config = match config::try_load() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("Could not read existing configuration; refusing to overwrite it: {error}");
+            return true;
+        }
+    };
     match command {
         "--mobile-enable" => {
             config.mobile.enabled = true;
             config.mobile.allow_lan = Some(true);
-            config.mobile.bind = "0.0.0.0".into();
+            if config::is_loopback_bind(&config.mobile.bind) {
+                config.mobile.bind = if config.mobile.bind.contains(':') { "::".into() } else { "0.0.0.0".into() };
+            }
             match config::save(&config) {
                 Ok(()) => println!(
                     "Mobile access enabled on {}:{}. Restart Agents Usage to apply it.",
@@ -188,6 +196,39 @@ struct MobileEndpoints {
     tailscale: Option<String>,
 }
 
+fn command_output_with_timeout(program: &str, args: &[&str], limit: Duration) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn discover_mobile_endpoints(port: u16) -> MobileEndpoints {
     let route_address = |bind: &str, destination: &str| {
         std::net::UdpSocket::bind(bind)
@@ -206,16 +247,10 @@ fn discover_mobile_endpoints(port: u16) -> MobileEndpoints {
         })
         .map(|address| mobile_lan_url(address, port));
 
-    let tailscale_status = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-        .ok()
+    let tailscale_status = command_output_with_timeout("tailscale", &["status", "--json"], Duration::from_secs(2))
         .filter(|output| output.status.success())
         .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
-    let tailscale_serve_status = std::process::Command::new("tailscale")
-        .args(["serve", "status", "--json"])
-        .output()
-        .ok()
+    let tailscale_serve_status = command_output_with_timeout("tailscale", &["serve", "status", "--json"], Duration::from_secs(2))
         .filter(|output| output.status.success())
         .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
     let tailscale = tailscale_status.as_ref().and_then(|status| {
@@ -760,14 +795,25 @@ fn focus_x11_popup(xid: u32) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(target_os = "linux")]
-fn x11_popup_has_input_focus(xid: u32) -> bool {
+fn x11_popup_has_input_focus(
+    connection_slot: &mut Option<x11rb::rust_connection::RustConnection>,
+    xid: u32,
+) -> bool {
     use x11rb::protocol::xproto::ConnectionExt as _;
-    let Ok((connection, _)) = x11rb::connect(None) else { return false; };
-    connection
-        .get_input_focus()
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .is_some_and(|reply| reply.focus == xid)
+    if connection_slot.is_none() {
+        *connection_slot = x11rb::connect(None).ok().map(|(conn, _)| conn);
+    }
+    let Some(connection) = connection_slot.as_ref() else {
+        return false;
+    };
+    match connection.get_input_focus().ok().and_then(|cookie| cookie.reply().ok()) {
+        Some(reply) => reply.focus == xid,
+        None => {
+            // Reconnect on the next poll if the X11 connection dropped.
+            *connection_slot = None;
+            false
+        }
+    }
 }
 
 fn panel_position_for_size(anchor: PanelAnchor, panel_w: i32, panel_h: i32) -> slint::PhysicalPosition {
@@ -968,10 +1014,21 @@ fn render_ui(
     last_anchor: &Arc<Mutex<Option<PanelAnchor>>>,
     empty_text: Option<&str>,
 ) {
+    render_ui_with_options(ui, accounts, config, last_anchor, empty_text, true, true);
+}
+
+fn render_ui_with_options(
+    ui: &MainWindow,
+    accounts: &Arc<Mutex<Vec<AccountRecord>>>,
+    config: &Arc<Mutex<AppConfig>>,
+    last_anchor: &Arc<Mutex<Option<PanelAnchor>>>,
+    empty_text: Option<&str>,
+    reposition_window: bool,
+    replace_settings_accounts: bool,
+) {
     let records = accounts.lock().map(|value| value.clone()).unwrap_or_default();
     let cfg = config.lock().map(|value| value.clone()).unwrap_or_default();
     sync_provider_icons(ui);
-    let (model, _) = ui_model::model(&records, &cfg);
     let (dashboard, enabled_count, dashboard_height) = ui_model::dashboard_model(&records, &cfg);
     let height = if ui.get_settings_visible() {
         ui.get_settings_height_px()
@@ -979,7 +1036,10 @@ fn render_ui(
         dashboard_height
     };
     ui.set_dashboard_height_px(dashboard_height);
-    ui.set_accounts(model);
+    if replace_settings_accounts || !ui.get_settings_visible() {
+        let (model, _) = ui_model::model(&records, &cfg);
+        ui.set_accounts(model);
+    }
     ui.set_dashboard_accounts(dashboard);
     ui.set_has_cliproxyapi_accounts(records.iter().any(|r| cliproxyapi::is_provider(&r.provider_id)));
     ui.set_group_cliproxyapi_accounts(cfg.group_cliproxyapi_accounts);
@@ -1039,8 +1099,10 @@ fn render_ui(
     ui.set_accounts_summary(format!("{} discovered · refresh also checks for new provider accounts", records.len()).into());
     if let Some(text) = empty_text { ui.set_empty_text(text.into()); }
     ui.set_desired_height_px(height);
-    if let Some(anchor) = last_anchor.lock().ok().and_then(|value| *value) {
-        position_panel_for_desired_height(ui, anchor, height);
+    if reposition_window {
+        if let Some(anchor) = last_anchor.lock().ok().and_then(|value| *value) {
+            position_panel_for_desired_height(ui, anchor, height);
+        }
     }
 }
 
@@ -1052,7 +1114,22 @@ fn schedule_render(
     empty_text: Option<String>,
 ) {
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        render_ui(&ui, &accounts, &config, &last_anchor, empty_text.as_deref());
+        let visible = ui.window().is_visible();
+        render_ui_with_options(&ui, &accounts, &config, &last_anchor, empty_text.as_deref(), visible, true);
+    });
+}
+
+fn schedule_tick_render(
+    ui: slint::Weak<MainWindow>,
+    accounts: Arc<Mutex<Vec<AccountRecord>>>,
+    config: Arc<Mutex<AppConfig>>,
+    last_anchor: Arc<Mutex<Option<PanelAnchor>>>,
+) {
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        let visible = ui.window().is_visible();
+        // Avoid replacing the Settings account VecModel on periodic countdown
+        // ticks so open color pickers and focused name inputs stay intact.
+        render_ui_with_options(&ui, &accounts, &config, &last_anchor, None, visible, false);
     });
 }
 
@@ -1208,7 +1285,11 @@ fn reconcile_live_accounts(records: &mut Vec<AccountRecord>, config: &mut AppCon
                 != normalized_account_email(snapshot.as_ref().and_then(|s| s.email.as_deref()));
             record.snapshot = snapshot;
             record.enabled = pref.enabled;
-            if let Some(name) = pref.display_name.clone() { record.display_name = name; }
+            if let Some(name) = pref.display_name.clone() {
+                record.display_name = name;
+            } else if changed {
+                record.display_name = default_account_name(record);
+            }
             if changed {
                 record.last_error = None;
                 record.confirm_credit_id.clear();
@@ -1893,9 +1974,14 @@ async fn perform_reset(
     let home = accounts
         .lock()
         .ok()
-        .and_then(|records| records.iter().find(|record| record.id == account_id).map(|record| record.home.clone()));
+        .and_then(|records| {
+            records
+                .iter()
+                .find(|record| record.id == account_id && record.provider_id == providers::OPENAI)
+                .map(|record| record.home.clone())
+        });
     let Some(home) = home else {
-        eprintln!("reset: account disappeared before confirmation: {account_id}");
+        eprintln!("reset: account is not an eligible OpenAI Codex account: {account_id}");
         finish(&ui, &reset_busy);
         return;
     };
@@ -2032,7 +2118,7 @@ fn spawn_worker(
             runtime.block_on(async move {
                 #[cfg(not(target_os = "linux"))]
                 let _ = open_on_start;
-                let codex_path = match codex::locate_codex(config.lock().ok().and_then(|cfg| cfg.codex_executable.clone()).as_deref()) {
+                let mut codex_path = match codex::locate_codex(config.lock().ok().and_then(|cfg| cfg.codex_executable.clone()).as_deref()) {
                     Ok(path) => {
                         Some(path)
                     }
@@ -2157,6 +2243,8 @@ fn spawn_worker(
                 );
                 #[cfg(target_os = "linux")]
                 let popup_focus_seen = Arc::new(AtomicBool::new(false));
+                #[cfg(target_os = "linux")]
+                let mut x11_focus_connection: Option<x11rb::rust_connection::RustConnection> = None;
 
                 while let Some(command) = rx.recv().await {
                     match command {
@@ -2278,6 +2366,12 @@ fn spawn_worker(
                                 if force { refresh_pending.store(true, Ordering::SeqCst); }
                                 continue;
                             }
+                            if codex_path.is_none() {
+                                let configured = config.lock().ok().and_then(|cfg| cfg.codex_executable.clone());
+                                if let Ok(found) = codex::locate_codex(configured.as_deref()) {
+                                    codex_path = Some(found);
+                                }
+                            }
                             let _ = ui.upgrade_in_event_loop(|ui| ui.set_refreshing(true));
                             let accounts2 = accounts.clone();
                             let config2 = config.clone();
@@ -2391,6 +2485,12 @@ fn spawn_worker(
                             );
                         }
                         WorkerCommand::ConsumeReset { account_id, credit_id } => {
+                            if codex_path.is_none() {
+                                let configured = config.lock().ok().and_then(|cfg| cfg.codex_executable.clone());
+                                if let Ok(found) = codex::locate_codex(configured.as_deref()) {
+                                    codex_path = Some(found);
+                                }
+                            }
                             let Some(codex_path) = codex_path.clone() else { continue; };
                             if reset_busy.swap(true, Ordering::SeqCst) {
                                 continue;
@@ -2554,7 +2654,7 @@ fn spawn_worker(
                                 .lock()
                                 .ok()
                                 .and_then(|guard| *guard)
-                                .is_some_and(x11_popup_has_input_focus);
+                                .is_some_and(|xid| x11_popup_has_input_focus(&mut x11_focus_connection, xid));
                             if focused {
                                 popup_focus_seen.store(true, Ordering::SeqCst);
                             } else if popup_focus_seen.load(Ordering::SeqCst) {
@@ -2564,7 +2664,7 @@ fn spawn_worker(
                             }
                         }
                         WorkerCommand::Tick => {
-                            schedule_render(ui.clone(), accounts.clone(), config.clone(), last_anchor_shared.clone(), None);
+                            schedule_tick_render(ui.clone(), accounts.clone(), config.clone(), last_anchor_shared.clone());
                         }
                         WorkerCommand::Quit => {
                             eprintln!("worker: quit requested");
@@ -2656,6 +2756,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if handle_mobile_command(&arguments) { return Ok(()); }
     updater::cleanup_old_binary();
+    antigravity::cleanup_stale_warm_tokens();
     let open_on_start = launch_mode(arguments) == LaunchMode::Open;
     #[cfg(target_os = "linux")]
     if activate_existing_instance(open_on_start) {
@@ -2702,12 +2803,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     ui.window().on_close_requested(|| CloseRequestResponse::HideWindow);
 
-    let mut loaded_config = config::load();
+    let (mut loaded_config, config_load_failed) = match config::try_load() {
+        Ok(cfg) => (cfg, false),
+        Err(error) => {
+            eprintln!("settings: existing config could not be read ({error}); avoiding overwriting it on startup");
+            (AppConfig::default(), true)
+        }
+    };
     loaded_config.antigravity_report = antigravity::read_effective_report();
     let migrated_display_preferences = config::migrate_display_preferences(&mut loaded_config);
     let migrated_mobile_access = mobile::migrate_legacy_access(&mut loaded_config);
     let migrated_persistent_sessions = mobile::make_device_sessions_persistent(&mut loaded_config);
-    if migrated_display_preferences || migrated_mobile_access || migrated_persistent_sessions {
+    if !config_load_failed && (migrated_display_preferences || migrated_mobile_access || migrated_persistent_sessions) {
         if let Err(error) = config::save(&loaded_config) {
             eprintln!("mobile: could not persist the phone-session migration: {error}");
         }
@@ -2719,14 +2826,14 @@ fn main() -> Result<(), slint::PlatformError> {
     let loaded_cache = accounts::reconcile(&mut loaded_config, loaded_cache, discovery_homes, antigravity_homes);
     let pending_manual_report = loaded_config.antigravity_report.clone();
     antigravity::set_quota(&mut loaded_config, pending_manual_report);
-    if loaded_config != before_identity_reconcile {
+    if !config_load_failed && loaded_config != before_identity_reconcile {
         if let Err(error) = config::save(&loaded_config) {
             eprintln!("settings: could not persist account identity reconciliation: {error}");
         }
     }
     let (loaded_cache, reconciled) = reconcile_cached_accounts(&mut loaded_config, loaded_cache);
     if reconciled {
-        if let Err(error) = config::save(&loaded_config) {
+        if !config_load_failed && let Err(error) = config::save(&loaded_config) {
             eprintln!("settings: could not persist reconciled account paths: {error}");
         }
         if let Err(error) = config::save_usage_cache(&loaded_cache) {
@@ -2765,11 +2872,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let panel_visible = Arc::new(AtomicBool::new(false));
     let (tx, rx) = unbounded_channel::<WorkerCommand>();
 
-    let initial_mobile_endpoints = discover_mobile_endpoints(
-        config.lock().ok().map(|cfg| cfg.mobile.port).unwrap_or(3765),
-    );
-    ui.set_mobile_lan_url(initial_mobile_endpoints.lan.unwrap_or_default().into());
-    ui.set_mobile_tailscale_url(initial_mobile_endpoints.tailscale.unwrap_or_default().into());
+    {
+        let ui_weak = ui.as_weak();
+        let port = config.lock().ok().map(|cfg| cfg.mobile.port).unwrap_or(3765);
+        thread::spawn(move || {
+            let endpoints = discover_mobile_endpoints(port);
+            let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                ui.set_mobile_lan_url(endpoints.lan.unwrap_or_default().into());
+                ui.set_mobile_tailscale_url(endpoints.tailscale.unwrap_or_default().into());
+            });
+        });
+    }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let _native_tray = match create_native_tray(tx.clone()) {
@@ -2827,7 +2940,13 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_mobile_allow_lan_changed(move |allow| {
             if let Ok(mut config) = config.lock() {
                 config.mobile.allow_lan = Some(allow);
-                config.mobile.bind = if allow { "0.0.0.0".into() } else { "127.0.0.1".into() };
+                if allow {
+                    if config::is_loopback_bind(&config.mobile.bind) {
+                        config.mobile.bind = if config.mobile.bind.contains(':') { "::".into() } else { "0.0.0.0".into() };
+                    }
+                } else {
+                    config.mobile.bind = if config.mobile.bind.contains(':') { "::1".into() } else { "127.0.0.1".into() };
+                }
             }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_mobile_status(
@@ -2853,39 +2972,66 @@ fn main() -> Result<(), slint::PlatformError> {
         let config = config.clone();
         let tx = tx.clone();
         ui.on_mobile_create_pairing(move || {
-            let port = config.lock().ok().map(|cfg| cfg.mobile.port).unwrap_or(3765);
-            let allow_lan = config.lock().ok().is_some_and(|cfg| cfg.mobile.allows_lan());
-            let mut endpoints = discover_mobile_endpoints(port);
-            if !allow_lan { endpoints.lan = None; }
-            let uses = u8::from(endpoints.lan.is_some()) + u8::from(endpoints.tailscale.is_some());
-            if uses == 0 {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_mobile_status("Choose Allow direct LAN or set up Tailscale, then show the QR.".into());
-                }
-                return;
-            }
-            let token = if let Ok(mut config) = config.lock() {
-                if !config.mobile.enabled {
-                    config.mobile.enabled = true;
-                }
-                mobile::create_pairing(&mut config, uses)
-            } else {
-                return;
-            };
-            let Ok(bundle) = mobile_pairing_bundle(&endpoints, &token) else {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_mobile_status("The detected phone addresses were invalid.".into());
-                }
-                return;
-            };
+            let ui_weak = ui_weak.clone();
+            let config = config.clone();
+            let tx = tx.clone();
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_mobile_lan_url(endpoints.lan.unwrap_or_default().into());
-                ui.set_mobile_tailscale_url(endpoints.tailscale.unwrap_or_default().into());
-                ui.set_mobile_pairing_link(bundle.clone().into());
-                ui.set_mobile_qr_cells(qr_cell_model(&bundle));
-                ui.set_mobile_status("QR ready · scan it with the phone camera".into());
+                ui.set_mobile_status("Detecting LAN and Tailscale routes…".into());
             }
-            send(&tx, WorkerCommand::PersistSettings);
+            thread::spawn(move || {
+                let (port, allow_lan, bind_addr) = config
+                    .lock()
+                    .ok()
+                    .map(|cfg| (cfg.mobile.port, cfg.mobile.allows_lan(), cfg.mobile.bind.clone()))
+                    .unwrap_or((3765, false, "127.0.0.1".into()));
+                let mut endpoints = discover_mobile_endpoints(port);
+                if !allow_lan { endpoints.lan = None; }
+                let mut needs_server_restart = false;
+                // If an IPv6-only LAN address was detected while bound to IPv4-only
+                // 0.0.0.0, switch the listener to IPv6/dual-stack "::" so phones can reach it.
+                if let Some(ref lan) = endpoints.lan
+                    && lan.starts_with("http://[")
+                    && bind_addr == "0.0.0.0"
+                    && let Ok(mut cfg) = config.lock()
+                {
+                    cfg.mobile.bind = "::".into();
+                    needs_server_restart = true;
+                }
+                let uses = u8::from(endpoints.lan.is_some()) + u8::from(endpoints.tailscale.is_some());
+                if uses == 0 {
+                    let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                        ui.set_mobile_status("Choose Allow direct LAN or set up Tailscale, then show the QR.".into());
+                    });
+                    return;
+                }
+                let token = if let Ok(mut cfg) = config.lock() {
+                    if !cfg.mobile.enabled {
+                        cfg.mobile.enabled = true;
+                        needs_server_restart = true;
+                    }
+                    mobile::create_pairing(&mut cfg, uses)
+                } else {
+                    return;
+                };
+                let Ok(bundle) = mobile_pairing_bundle(&endpoints, &token) else {
+                    let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                        ui.set_mobile_status("The detected phone addresses were invalid.".into());
+                    });
+                    return;
+                };
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_mobile_lan_url(endpoints.lan.unwrap_or_default().into());
+                    ui.set_mobile_tailscale_url(endpoints.tailscale.unwrap_or_default().into());
+                    ui.set_mobile_pairing_link(bundle.clone().into());
+                    ui.set_mobile_qr_cells(qr_cell_model(&bundle));
+                    ui.set_mobile_status("QR ready · scan it with the phone camera".into());
+                });
+                if needs_server_restart {
+                    send(&tx, WorkerCommand::MobileConfigChanged);
+                } else {
+                    send(&tx, WorkerCommand::PersistSettings);
+                }
+            });
         });
     }
     {
@@ -2965,12 +3111,17 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_back_to_dashboard(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 render_ui(&ui, &accounts, &config, &last_anchor, None);
+                if last_anchor.lock().ok().and_then(|value| *value).is_none() {
+                    position_panel_standalone(&ui, ui.get_desired_height_px());
+                }
             }
         });
     }
     {
+        let ui_weak = ui.as_weak();
         let accounts = accounts.clone();
         let config_arc = config.clone();
+        let last_anchor = last_anchor_shared.clone();
         let tx = tx.clone();
         ui.on_account_custom_color_changed(move |id, color| {
             let color = color_hex(color);
@@ -2983,6 +3134,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some((provider_id, home)) = home {
                 if let Ok(mut cfg) = config_arc.lock() {
                     config::preference_for_provider_mut(&mut cfg, &provider_id, &home).color = Some(color);
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    render_ui(&ui, &accounts, &config_arc, &last_anchor, None);
                 }
                 send(&tx, WorkerCommand::PersistSettings);
             }

@@ -106,9 +106,11 @@ pub fn account_view(
     };
     let target_detail_height = detail_target_height(detail_windows.len(), reset_count > 0, credits.len());
     // Header (24) + primary limit line (20) + vertical padding (10) + gap (2).
+    // Each additional line in the VerticalLayout adds its own height (20) plus
+    // the 2 px layout spacing.
     let row_height = 56.0
-        + if show_short { 20.0 } else { 0.0 }
-        + if record.last_error.is_some() && long.is_some() { 18.0 } else { 0.0 }
+        + if show_short { 22.0 } else { 0.0 }
+        + if record.last_error.is_some() && long.is_some() { 22.0 } else { 0.0 }
         + detail_height;
 
     let long_label = long
@@ -407,20 +409,35 @@ fn group_view(id: &str, members: &[&AccountRecord], config: &AppConfig, expanded
     if let Some(first) = limits.first() { view.long_label = first.label.clone(); view.long_percent_text = first.percent_text.clone(); view.long_segments = first.segments.clone(); }
     view.has_short_limit = limits.len() > 1;
     if let Some(second) = limits.get(1) { view.short_label = second.label.clone(); view.short_percent_text = second.percent_text.clone(); view.short_segments = second.segments.clone(); }
-    view.detail_height_px = limits.len().saturating_sub(2) as f32 * 20.0;
-    view.row_height_px = 56.0 + if view.has_error && view.has_usage { 18.0 } else { 0.0 }
-        + if view.has_short_limit { 20.0 } else { 0.0 }
+    let extra_limits = limits.len().saturating_sub(2);
+    view.detail_height_px = if extra_limits == 0 {
+        0.0
+    } else {
+        extra_limits as f32 * 20.0 + extra_limits.saturating_sub(1) as f32 + 5.0
+    };
+    view.row_height_px = 56.0
+        + if view.has_error && view.has_usage { 22.0 } else { 0.0 }
+        + if view.has_short_limit { 22.0 } else { 0.0 }
         + if expanded { view.detail_height_px } else { 0.0 };
     view.detail_limits = Rc::new(VecModel::from(limits.into_iter().skip(2).collect::<Vec<_>>())).into();
     view
 }
 
 fn detail_target_height(limit_rows: usize, has_reset_count: bool, reset_rows: usize) -> f32 {
+    let total_items = limit_rows
+        + usize::from(has_reset_count)
+        + usize::from(reset_rows > 0)
+        + reset_rows;
+    if total_items == 0 {
+        return 0.0;
+    }
+    let spacing = total_items.saturating_sub(1) as f32;
     limit_rows as f32 * 20.0
         + (if has_reset_count { 18.0 } else { 0.0 })
         + (if reset_rows > 0 { 3.0 } else { 0.0 })
         + reset_rows as f32 * 30.0
-        + (if reset_rows > 0 { 9.0 } else if has_reset_count { 5.0 } else { 0.0 })
+        + spacing
+        + (if reset_rows > 0 { 9.0 } else { 5.0 })
 }
 
 fn remaining_fraction(window: &RateWindow) -> f32 {
@@ -466,7 +483,7 @@ fn window_label(window: &RateWindow, fallback: Option<&str>, long: bool) -> Stri
     if let Some(label) = window.label.as_deref().filter(|label| !label.trim().is_empty()) {
         return label.to_string();
     }
-    match window.duration_mins {
+    match window.duration_mins.filter(|&m| m > 0) {
         Some(10_080) => "Weekly".into(),
         Some(300) => "5-hour".into(),
         Some(minutes) if minutes % 1_440 == 0 => {
@@ -520,7 +537,7 @@ fn format_reset_clock<T: TimeZone>(timestamp: i64, now: i64, use_24_hour: bool, 
 
 fn reset_timer_color(window: &RateWindow, now: i64) -> Color {
     let remaining = window.resets_at.unwrap_or(now).saturating_sub(now).max(0) as f32;
-    let maximum = window.duration_mins.unwrap_or(10_080) as f32 * 60.0;
+    let maximum = window.duration_mins.filter(|&m| m > 0).unwrap_or(10_080) as f32 * 60.0;
     let minimum = maximum / 10.0;
     let red_weight = ((remaining - minimum) / (maximum - minimum)).clamp(0.0, 1.0);
     let hue = 120.0 * (1.0 - red_weight);
@@ -535,7 +552,7 @@ fn format_expiry(timestamp: i64, now: i64) -> String {
             format!("{} {} at {}", MONTHS[value.month0() as usize], value.day(), value.format("%H:%M"))
         })
         .unwrap_or_else(|| "Unknown expiry".into());
-    let days = ((timestamp - now).max(0) + 86_399) / 86_400;
+    let days = timestamp.saturating_sub(now).max(0).saturating_add(86_399) / 86_400;
     match days {
         0 => format!("Expires {date_text}"),
         1 => format!("Expires {date_text} · 1 day"),
@@ -1088,7 +1105,7 @@ mod tests {
         assert_eq!(group.long_percent_text.as_str(), "2/2");
         assert_eq!(group.long_segments.row_count(), 2);
         assert_eq!(group.long_segments.row_data(0).unwrap().remaining, 0.75);
-        assert_eq!(height, super::PANEL_HEADER_HEIGHT + 76.0 + super::PANEL_BOTTOM_PADDING);
+        assert_eq!(height, super::PANEL_HEADER_HEIGHT + 78.0 + super::PANEL_BOTTOM_PADDING);
         assert_eq!(model(&records, &config).0.row_count(), 2, "Settings keeps both real accounts");
         assert_eq!(config, original);
         config.expanded_cliproxyapi_groups.push(group.id.to_string());

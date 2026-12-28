@@ -49,10 +49,10 @@ fn read_auth(path: &Path) -> Result<Value, ProviderError> {
     serde_json::from_slice(&bytes).map_err(|_| ProviderError::Message("CLIProxyAPI credential is invalid · check its sign-in".into()))
 }
 
-fn auth_type(auth: &Value) -> Option<&str> {
+fn auth_type(auth: &Value) -> Option<String> {
     let kind = auth.get("type")?.as_str()?.trim();
     (!kind.is_empty() && kind.len() <= 64 && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-        .then_some(kind)
+        .then(|| kind.to_ascii_lowercase())
 }
 
 pub fn candidates(config: &AppConfig) -> Vec<ProviderCandidate> {
@@ -75,23 +75,67 @@ pub fn candidates(config: &AppConfig) -> Vec<ProviderCandidate> {
     result
 }
 
+fn parse_yaml_scalar(scalar: &str) -> Option<String> {
+    let scalar = scalar.trim();
+    if let Some(rest) = scalar.strip_prefix('"') {
+        // Parse a double-quoted YAML/JSON string left-to-right so quotes inside
+        // trailing `# comments` do not corrupt the closing quote search.
+        let mut escaped = false;
+        for (idx, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return serde_json::from_str::<String>(&scalar[..=idx + 1]).ok();
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = scalar.strip_prefix('\'') {
+        // YAML single-quoted string: `''` escapes a literal `'`.
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Some(out);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return None;
+    }
+    let unquoted = match scalar.find(" #").into_iter().chain(scalar.find("\t#")).min() {
+        Some(pos) => &scalar[..pos],
+        None => scalar,
+    };
+    Some(unquoted.trim().to_string())
+}
+
 fn configured_auth_dir(config: &Path, home: &Path) -> Option<PathBuf> {
     // Only the ordinary YAML path scalar is needed; never load or expose the
     // rest of a proxy config, which can contain management and provider keys.
-    let mut text = String::new();
-    fs::File::open(config).ok()?.take(65_536).read_to_string(&mut text).ok()?;
-    let scalar = text.lines().filter(|line| !line.starts_with(char::is_whitespace))
-        .find_map(|line| line.strip_prefix("auth-dir:"))?.trim();
-    let path = if scalar.starts_with('"') {
-        let end = scalar.rfind('"')?;
-        serde_json::from_str::<String>(&scalar[..=end]).ok()?
-    } else if scalar.starts_with('\'') {
-        let end = scalar.rfind('\'')?;
-        scalar.get(1..end)?.replace("''", "'")
-    } else { scalar.split(" #").next()?.trim().to_string() };
+    let mut bytes = Vec::new();
+    fs::File::open(config).ok()?.take(65_536).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let scalar = text
+        .lines()
+        .filter(|line| !line.starts_with(char::is_whitespace))
+        .find_map(|line| line.strip_prefix("auth-dir:"))?;
+    let path = parse_yaml_scalar(scalar)?;
     if path.is_empty() { return None; }
     if path == "~" { return Some(home.to_path_buf()); }
-    if let Some(path) = path.strip_prefix("~/") { return Some(home.join(path)); }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        return Some(home.join(rest));
+    }
     let path = PathBuf::from(path);
     // CLIProxyAPI resolves relative paths against its own working directory,
     // which may differ from both ours and the config directory. Do not guess.
@@ -111,19 +155,30 @@ fn candidates_in(directory: &Path) -> Vec<ProviderCandidate> {
 }
 
 pub fn is_marked(provider: &str, path: &Path) -> bool {
-    if provider == "cliproxyapi:antigravity" { return false; }
-    read_auth(path).ok().is_some_and(|auth| auth_type(&auth).is_some_and(|kind| provider.strip_prefix(PREFIX) == Some(kind)))
+    if provider.eq_ignore_ascii_case("cliproxyapi:antigravity") { return false; }
+    read_auth(path)
+        .ok()
+        .is_some_and(|auth| auth_type(&auth).as_deref() == provider.strip_prefix(PREFIX))
 }
 
 pub fn local_email(path: &Path) -> Option<String> {
     let auth = read_auth(path).ok()?;
-    auth.get("email").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string)
+    auth.get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub fn local_identity(provider: &str, path: &Path) -> Option<(Option<String>, Option<String>)> {
     let auth = read_auth(path).ok()?;
-    if auth_type(&auth) != provider.strip_prefix(PREFIX) { return None; }
-    let email = auth.get("email").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
+    if auth_type(&auth).as_deref() != provider.strip_prefix(PREFIX) { return None; }
+    let email = auth
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Some((email, quota_identity_from_auth(provider, &auth)))
 }
 
@@ -135,27 +190,34 @@ pub fn quota_identity(provider: &str, home: &Path) -> Option<String> {
     quota_identity_from_auth(provider, &auth)
 }
 
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn auth_account_id(auth: &Value) -> Option<&str> {
+    non_empty_str(auth.get("account_id")).or_else(|| non_empty_str(auth.pointer("/tokens/account_id")))
+}
+
 fn quota_identity_from_auth(provider: &str, auth: &Value) -> Option<String> {
     if native_provider(provider) != providers::OPENAI { return None; }
-    let account = auth.get("account_id").or_else(|| auth.pointer("/tokens/account_id"))?.as_str()?;
-    if account.is_empty() { return None; }
+    let account = auth_account_id(auth)?;
     Some(format!("openai:{account}"))
 }
 
 pub fn group_id(home: &Path) -> String { format!("{GROUP_PREFIX}{}", crate::canonical_id(home.parent().unwrap_or(home))) }
 
 pub async fn read_account(candidate: &ProviderCandidate) -> Result<ProviderReading, ProviderError> {
-    if candidate.provider_id == "cliproxyapi:antigravity" {
+    if candidate.provider_id.eq_ignore_ascii_case("cliproxyapi:antigravity") {
         return Err(ProviderError::Message("Save an Antigravity snapshot in Settings".into()));
     }
     let auth = read_auth(&candidate.home)?;
-    if auth_type(&auth) != candidate.provider_id.strip_prefix(PREFIX) {
+    if auth_type(&auth).as_deref() != candidate.provider_id.strip_prefix(PREFIX) {
         return Err(ProviderError::Message("CLIProxyAPI credential changed provider · refresh account discovery".into()));
     }
     let mut snapshot = UsageSnapshot {
         quota_identity: quota_identity_from_auth(&candidate.provider_id, &auth),
-        email: auth.get("email").and_then(Value::as_str).map(str::to_string),
-        plan_type: auth.get("plan_type").and_then(Value::as_str).map(str::to_string),
+        email: non_empty_str(auth.get("email")).map(str::to_string),
+        plan_type: non_empty_str(auth.get("plan_type")).map(str::to_string),
         bucket_name: Some(provider_name(&candidate.provider_id).into()),
         windows: Vec::new(), reset_available_count: 0, reset_credits: Vec::new(),
         fetched_at: Some(chrono::Utc::now().timestamp()),
@@ -163,22 +225,33 @@ pub async fn read_account(candidate: &ProviderCandidate) -> Result<ProviderReadi
     if auth.get("disabled").and_then(Value::as_bool) == Some(true) {
         return Ok(ProviderReading { snapshot, notice: Some("Disabled in CLIProxyAPI".into()) });
     }
-    let token = auth.get("access_token").or_else(|| auth.pointer("/token/access_token"))
-        .and_then(Value::as_str).filter(|s| !s.is_empty());
+    let token = non_empty_str(auth.get("access_token"))
+        .or_else(|| non_empty_str(auth.pointer("/token/access_token")));
     let Some(token) = token else {
         return Ok(ProviderReading { snapshot, notice: Some("Quota is unavailable for this CLIProxyAPI credential type".into()) });
     };
     let kind = candidate.provider_id.strip_prefix(PREFIX).unwrap_or_default();
     let client = providers::http_client("CLIProxyAPI")?;
+    let expected_account_id = auth_account_id(&auth);
     let value = match kind {
         "codex" => {
             let mut request = client.get("https://chatgpt.com/backend-api/wham/usage").bearer_auth(token);
-            if let Some(account) = auth.get("account_id").and_then(Value::as_str) { request = request.header("ChatGPT-Account-Id", account); }
-            response_json(request).await?
+            if let Some(account) = expected_account_id {
+                request = request.header("ChatGPT-Account-Id", account);
+            }
+            let body = response_json(request).await?;
+            if let Some(expected) = expected_account_id
+                && non_empty_str(body.get("account_id")).is_some_and(|actual| actual != expected)
+            {
+                return Err(ProviderError::Message(
+                    "CLIProxyAPI Codex response did not match the credential's account".into(),
+                ));
+            }
+            body
         }
         "claude" => response_json(client.get("https://api.anthropic.com/api/oauth/usage").bearer_auth(token).header("anthropic-beta", "oauth-2025-04-20")).await?,
         "gemini" => {
-            if let Some(project) = auth.get("project_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(project) = non_empty_str(auth.get("project_id")) {
                 google_post(&client, token, "retrieveUserQuota", json!({"project":project})).await?
             } else {
                 let cache_key = format!(
@@ -189,18 +262,19 @@ pub async fn read_account(candidate: &ProviderCandidate) -> Result<ProviderReadi
                 if let Some(project) = providers::cached_gemini_project(&cache_key) {
                     match google_post(&client, token, "retrieveUserQuota", json!({"project":project})).await {
                         Ok(value) => value,
-                        Err(_) => {
+                        Err(error) if is_project_lookup_retryable(&error) => {
                             providers::invalidate_gemini_project(&cache_key);
                             let load = google_post(&client, token, "loadCodeAssist", json!({"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}})).await?;
-                            let project = load.get("cloudaicompanionProject").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+                            let project = non_empty_str(load.get("cloudaicompanionProject")).map(str::to_string)
                                 .ok_or_else(|| ProviderError::Message("CLIProxyAPI Gemini account has no Code Assist project".into()))?;
                             providers::store_gemini_project(cache_key, project.clone());
                             google_post(&client, token, "retrieveUserQuota", json!({"project":project})).await?
                         }
+                        Err(error) => return Err(error),
                     }
                 } else {
                     let load = google_post(&client, token, "loadCodeAssist", json!({"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}})).await?;
-                    let project = load.get("cloudaicompanionProject").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+                    let project = non_empty_str(load.get("cloudaicompanionProject")).map(str::to_string)
                         .ok_or_else(|| ProviderError::Message("CLIProxyAPI Gemini account has no Code Assist project".into()))?;
                     providers::store_gemini_project(cache_key, project.clone());
                     google_post(&client, token, "retrieveUserQuota", json!({"project":project})).await?
@@ -211,7 +285,7 @@ pub async fn read_account(candidate: &ProviderCandidate) -> Result<ProviderReadi
     };
     snapshot.windows = match kind {
         "codex" => {
-            if let Some(plan) = value.get("plan_type").and_then(Value::as_str) { snapshot.plan_type = Some(plan.into()); }
+            if let Some(plan) = non_empty_str(value.get("plan_type")) { snapshot.plan_type = Some(plan.into()); }
             normalize_codex(&value, chrono::Utc::now().timestamp())
         }
         "claude" => providers::normalize_claude_usage(&value),
@@ -222,41 +296,143 @@ pub async fn read_account(candidate: &ProviderCandidate) -> Result<ProviderReadi
     Ok(ProviderReading { snapshot, notice: None })
 }
 
+fn is_project_lookup_retryable(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::Request { source, .. }
+            if source
+                .status()
+                .is_some_and(|s| matches!(s, reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND))
+    )
+}
+
 async fn google_post(client: &reqwest::Client, token: &str, method: &str, body: Value) -> Result<Value, ProviderError> {
     response_json(client.post(format!("https://cloudcode-pa.googleapis.com/v1internal:{method}"))
         .bearer_auth(token).json(&body)).await
 }
 
 async fn response_json(request: reqwest::RequestBuilder) -> Result<Value, ProviderError> {
-    let response = request.send().await.map_err(|source| ProviderError::Request { provider: "CLIProxyAPI", source })?;
+    let mut response = request.send().await.map_err(|source| ProviderError::Request { provider: "CLIProxyAPI", source })?;
     if matches!(response.status(), reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) {
         return Err(ProviderError::Message("CLIProxyAPI sign-in expired or denied · let CLIProxyAPI refresh it, then try again".into()));
     }
-    response.error_for_status().map_err(|source| ProviderError::Request { provider: "CLIProxyAPI", source })?
-        .json().await.map_err(|source| ProviderError::Request { provider: "CLIProxyAPI", source })
+    response = response.error_for_status().map_err(|source| ProviderError::Request { provider: "CLIProxyAPI", source })?;
+    if response.content_length().is_some_and(|len| len > MAX_AUTH_BYTES) {
+        return Err(ProviderError::Message("CLIProxyAPI quota response exceeds size limit".into()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|source| ProviderError::Request { provider: "CLIProxyAPI", source })?
+    {
+        if chunk.len() as u64 > MAX_AUTH_BYTES.saturating_sub(body.len() as u64) {
+            return Err(ProviderError::Message("CLIProxyAPI quota response exceeds size limit".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| ProviderError::Message("CLIProxyAPI returned invalid quota JSON".into()))
 }
 
-fn normalize_codex(value: &Value, now: i64) -> Vec<RateWindow> {
-    let mut pools = vec![(None, value.get("rate_limit").or_else(|| value.get("rateLimit"))),
-        (Some("Code review".to_string()), value.get("code_review_rate_limit").or_else(|| value.get("codeReviewRateLimit")))];
-    if let Some(additional) = value.get("additional_rate_limits").and_then(Value::as_array) {
-        pools.extend(additional.iter().enumerate().map(|(index, pool)| (Some(pool.get("limit_name").or_else(|| pool.get("metered_feature")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("Additional quota {}", index + 1))), pool.get("rate_limit"))));
+fn format_codex_period(duration: Option<u64>) -> String {
+    match duration {
+        Some(300) => "5-hour".into(),
+        Some(10_080) => "Weekly".into(),
+        Some(43_200) => "Monthly".into(),
+        Some(1_440) => "Daily".into(),
+        Some(m) if m % 1_440 == 0 => format!("{}-day", m / 1_440),
+        Some(m) if m % 60 == 0 => format!("{}-hour", m / 60),
+        Some(m) => format!("{m}-min"),
+        None => "Usage".into(),
     }
+}
+
+fn non_null(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|v| !v.is_null())
+}
+
+fn normalize_codex_pools(
+    pools: Vec<(Option<String>, Option<String>, Option<&Value>)>,
+    now: i64,
+) -> Vec<RateWindow> {
     let mut windows = Vec::new();
-    for (pool_name, pool) in pools {
-        for field in ["primary_window", "secondary_window"] {
-            let Some(window) = pool.and_then(|p| p.get(field)) else { continue; };
-            let Some(used) = window.get("used_percent").and_then(Value::as_f64).filter(|n| n.is_finite()) else { continue; };
-            let duration = window.get("limit_window_seconds").and_then(Value::as_u64).map(|s| s / 60);
-            let period = match duration { Some(300) => "5-hour".into(), Some(10_080) => "Weekly".into(), Some(43_200) => "Monthly".into(), Some(1_440) => "Daily".into(), Some(m) if m % 60 == 0 => format!("{}-hour", m / 60), Some(m) => format!("{m}-min"), None => "Usage".into() };
+    for (pool_id_prefix, pool_name, pool) in pools {
+        let Some(pool) = pool.and_then(Value::as_object) else { continue; };
+        for (snake, camel) in [("primary_window", "primaryWindow"), ("secondary_window", "secondaryWindow")] {
+            let Some(window) = non_null(pool.get(snake)).or_else(|| non_null(pool.get(camel))) else { continue; };
+            let Some(used) = window
+                .get("used_percent")
+                .or_else(|| window.get("usedPercent"))
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+            else {
+                continue;
+            };
+            let duration = window
+                .get("limit_window_seconds")
+                .or_else(|| window.get("limitWindowSeconds"))
+                .and_then(Value::as_u64)
+                .map(|s| s / 60)
+                .filter(|&m| m > 0);
+            let period = format_codex_period(duration);
+            let reset = providers::timestamp(window.get("reset_at").or_else(|| window.get("resetAt"))).or_else(|| {
+                window
+                    .get("reset_after_seconds")
+                    .or_else(|| window.get("resetAfterSeconds"))
+                    .and_then(Value::as_i64)
+                    .map(|s| now.saturating_add(s.max(0)))
+            });
             windows.push(RateWindow {
-                pool_id: Some(pool_name.as_ref().map(|name| format!("codex:{name}:{field}")).unwrap_or_else(|| format!("codex:{field}"))),
-                label: Some(pool_name.as_ref().map(|name| format!("{period} · {name}")).unwrap_or(period)),
-                used_percent: (used as f32).clamp(0.0, 100.0), duration_mins: duration,
-                resets_at: providers::timestamp(window.get("reset_at")).or_else(|| window.get("reset_after_seconds").and_then(Value::as_i64).map(|s| now.saturating_add(s.max(0)))),
+                pool_id: Some(match &pool_id_prefix {
+                    Some(prefix) => format!("codex:{prefix}:{snake}"),
+                    None => format!("codex:{snake}"),
+                }),
+                label: Some(match &pool_name {
+                    Some(name) => format!("{period} · {name}"),
+                    None => period,
+                }),
+                used_percent: (used as f32).clamp(0.0, 100.0),
+                duration_mins: duration,
+                resets_at: reset,
             });
         }
     }
+    windows
+}
+
+pub(crate) fn normalize_codex_extra_pools(value: &Value, now: i64) -> Vec<RateWindow> {
+    let mut pools: Vec<(Option<String>, Option<String>, Option<&Value>)> = vec![(
+        Some("code_review".into()),
+        Some("Code review".into()),
+        non_null(value.get("code_review_rate_limit")).or_else(|| non_null(value.get("codeReviewRateLimit"))),
+    )];
+    if let Some(additional) = non_null(value.get("additional_rate_limits"))
+        .or_else(|| non_null(value.get("additionalRateLimits")))
+        .and_then(Value::as_array)
+    {
+        pools.extend(additional.iter().enumerate().map(|(index, pool)| {
+            let name = non_empty_str(pool.get("limit_name"))
+                .or_else(|| non_empty_str(pool.get("limitName")))
+                .or_else(|| non_empty_str(pool.get("metered_feature")))
+                .or_else(|| non_empty_str(pool.get("meteredFeature")))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Additional quota {}", index + 1));
+            let inner = non_null(pool.get("rate_limit")).or_else(|| non_null(pool.get("rateLimit")));
+            (Some(format!("additional:{index}:{name}")), Some(name), inner)
+        }));
+    }
+    normalize_codex_pools(pools, now)
+}
+
+fn normalize_codex(value: &Value, now: i64) -> Vec<RateWindow> {
+    let primary = vec![(
+        None,
+        None,
+        non_null(value.get("rate_limit")).or_else(|| non_null(value.get("rateLimit"))),
+    )];
+    let mut windows = normalize_codex_pools(primary, now);
+    windows.extend(normalize_codex_extra_pools(value, now));
     windows
 }
 
@@ -311,6 +487,13 @@ mod tests {
         fs::write(&path, "auth-dir: './relative-to-proxy-working-directory'\n").unwrap();
         assert_eq!(configured_auth_dir(&path, &root), None);
         fs::write(&path, "auth-dir: \"/tmp/proxy-auth\"\n").unwrap();
+        assert_eq!(configured_auth_dir(&path, &root), Some(PathBuf::from("/tmp/proxy-auth")));
+        // Quotes/apostrophes inside trailing comments and tab comments must not corrupt the path.
+        fs::write(&path, "auth-dir: '~/proxy auths' # user's proxy auths\n").unwrap();
+        assert_eq!(configured_auth_dir(&path, &root), Some(root.join("proxy auths")));
+        fs::write(&path, "auth-dir: \"/tmp/proxy-auth\" # \"prod\"\n").unwrap();
+        assert_eq!(configured_auth_dir(&path, &root), Some(PathBuf::from("/tmp/proxy-auth")));
+        fs::write(&path, "\u{FEFF}auth-dir: /tmp/proxy-auth\t# comment\n").unwrap();
         assert_eq!(configured_auth_dir(&path, &root), Some(PathBuf::from("/tmp/proxy-auth")));
         fs::remove_dir_all(root).unwrap();
     }

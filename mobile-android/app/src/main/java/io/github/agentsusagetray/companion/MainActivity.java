@@ -2,6 +2,7 @@ package io.github.agentsusagetray.companion;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -19,6 +20,7 @@ import android.os.Bundle;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.view.Gravity;
 import android.view.View;
@@ -102,13 +104,17 @@ public final class MainActivity extends Activity {
     private boolean usagePageAvailable;
     private boolean loadingCachedFallback;
     private String currentBase;
+    private OnBackInvokedCallback backInvokedCallback;
     private ConnectivityManager connectivityManager;
     private boolean networkCallbackRegistered;
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
         @Override
         public void onAvailable(Network network) {
             mainHandler.post(() -> {
-                if (currentBase == null && !endpointBases.isEmpty() && !pairingActive()) {
+                if (healthCheckInProgress || pairingActive() || setupView.getVisibility() == View.VISIBLE) {
+                    return;
+                }
+                if (currentBase == null && !endpointBases.isEmpty()) {
                     connectToPreferredEndpoint();
                 } else {
                     verifyCurrentEndpoint();
@@ -146,12 +152,14 @@ public final class MainActivity extends Activity {
         buildInterface();
         configureWebView();
         if (Build.VERSION.SDK_INT >= 33) {
+            backInvokedCallback = this::handleBack;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backInvokedCallback);
         }
 
-        String incoming = incomingPairingLink(getIntent());
+        String incoming = savedInstanceState == null ? incomingPairingLink(getIntent()) : null;
         if (incoming != null) {
+            setIntent(new Intent(this, MainActivity.class));
             pairingInput.setText(incoming);
             beginPairing(incoming);
         } else if (endpointBases.isEmpty()) {
@@ -164,11 +172,13 @@ public final class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        setIntent(intent);
         String incoming = incomingPairingLink(intent);
         if (incoming != null) {
+            setIntent(new Intent(this, MainActivity.class));
             pairingInput.setText(incoming);
             beginPairing(incoming);
+        } else {
+            setIntent(intent);
         }
     }
 
@@ -216,6 +226,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && backInvokedCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);
+            backInvokedCallback = null;
+        }
         periodicHealthEnabled = false;
         mainHandler.removeCallbacksAndMessages(null);
         connectionGeneration.incrementAndGet();
@@ -240,14 +254,10 @@ public final class MainActivity extends Activity {
                 showUsagePage();
                 return;
             }
-            if (endpointBases.isEmpty()) {
-                finish();
-            } else {
-                connectToPreferredEndpoint();
-            }
+            finish();
             return;
         }
-        showSetup(null);
+        finish();
     }
 
     private void buildInterface() {
@@ -399,8 +409,14 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         updateParams.setMargins(0, dp(16), 0, 0);
         content.addView(updates, updateParams);
-        updates.setOnClickListener(view -> startActivity(new Intent(
-                Intent.ACTION_VIEW, Uri.parse("https://github.com/rayan6ms/agents-usage/releases/latest"))));
+        updates.setOnClickListener(view -> {
+            try {
+                startActivity(new Intent(
+                        Intent.ACTION_VIEW, Uri.parse("https://github.com/rayan6ms/agents-usage/releases/latest")));
+            } catch (ActivityNotFoundException ignored) {
+                Toast.makeText(this, "No web browser is available to open the releases page.", Toast.LENGTH_SHORT).show();
+            }
+        });
 
         TextView version = text("Agents Usage " + BuildConfig.VERSION_NAME, 12, MUTED);
         version.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -631,7 +647,15 @@ public final class MainActivity extends Activity {
         webView.setVisibility(View.VISIBLE);
     }
 
+    private void clearEndpointCookie(String base) {
+        String secure = base != null && base.startsWith("https://") ? "; Secure" : "";
+        CookieManager.getInstance().setCookie(base, "agents_usage_mobile=; Path=" + cookiePath(base)
+                + "; Max-Age=0; HttpOnly; SameSite=Strict" + secure);
+        CookieManager.getInstance().flush();
+    }
+
     private void clearEndpointStorage(String base) {
+        clearEndpointCookie(base);
         WebStorage.getInstance().deleteOrigin(origin(base));
         if (!base.equals(currentBase)) return;
         usagePageAvailable = false;
@@ -644,24 +668,36 @@ public final class MainActivity extends Activity {
     private void verifyCurrentEndpoint() {
         if (healthCheckInProgress || currentBase == null || pairingActive()
                 || setupView.getVisibility() == View.VISIBLE) return;
-        String checkedBase = currentBase;
+        final String checkedBase = currentBase;
+        final int generation = connectionGeneration.get();
         healthCheckInProgress = true;
         connectionExecutor.execute(() -> {
             int status = healthStatus(checkedBase);
             mainHandler.post(() -> {
+                if (generation != connectionGeneration.get() || isFinishing() || isDestroyed()) return;
                 healthCheckInProgress = false;
-                if (isFinishing() || isDestroyed() || !checkedBase.equals(currentBase)) return;
+                if (pairingActive() || setupView.getVisibility() == View.VISIBLE || !checkedBase.equals(currentBase)) return;
                 if (status != HttpURLConnection.HTTP_NO_CONTENT) {
-                    if (status == HttpURLConnection.HTTP_UNAUTHORIZED
-                            || status == HttpURLConnection.HTTP_FORBIDDEN) {
+                    boolean rejected = status == HttpURLConnection.HTTP_UNAUTHORIZED
+                            || status == HttpURLConnection.HTTP_FORBIDDEN;
+                    if (rejected) {
                         clearEndpointStorage(checkedBase);
                     }
                     List<String> candidates = new ArrayList<>();
                     for (String base : endpointBases) {
                         if (!base.equals(checkedBase)) candidates.add(base);
                     }
-                    candidates.add(checkedBase);
-                    probeAndLoad(candidates, "None of the saved desktops could be reached.");
+                    if (!rejected) {
+                        candidates.add(checkedBase);
+                    }
+                    if (candidates.isEmpty()) {
+                        handleConnectionFailure(
+                                checkedBase,
+                                "A saved desktop rejected this phone. Generate a new pairing link.",
+                                true);
+                    } else {
+                        probeAndLoad(candidates, "None of the saved desktops could be reached.");
+                    }
                 }
             });
         });
@@ -809,9 +845,6 @@ public final class MainActivity extends Activity {
     }
 
     private void removeEndpoint(String base) {
-        CookieManager.getInstance().setCookie(base, "agents_usage_mobile=; Path=" + cookiePath(base)
-                + "; Max-Age=0; HttpOnly; SameSite=Strict");
-        CookieManager.getInstance().flush();
         clearEndpointStorage(base);
         endpointBases.remove(base);
         if (base.equals(preferences.getString(LAST_ENDPOINT_KEY, null))) {
@@ -898,10 +931,23 @@ public final class MainActivity extends Activity {
 
     private String pairingRequestUrl(String pairingUrl) {
         try {
-            String name = (Build.MANUFACTURER + " " + Build.MODEL).trim();
-            return pairingUrl
-                    + "&device=" + URLEncoder.encode(name, "UTF-8")
-                    + "&device_id=" + URLEncoder.encode(deviceId, "UTF-8");
+            StringBuilder url = new StringBuilder(pairingUrl);
+            String query = new URI(pairingUrl).getRawQuery();
+            boolean hasDevice = query != null && query.matches("(^|.*&)device=.*");
+            boolean hasDeviceId = query != null && query.matches("(^|.*&)device_id=.*");
+            if (!hasDevice) {
+                String name = (Build.MANUFACTURER + " " + Build.MODEL).trim();
+                url.append(query == null ? "?" : "&")
+                        .append("device=")
+                        .append(URLEncoder.encode(name, "UTF-8"));
+                query = "";
+            }
+            if (!hasDeviceId) {
+                url.append(query == null ? "?" : "&")
+                        .append("device_id=")
+                        .append(URLEncoder.encode(deviceId, "UTF-8"));
+            }
+            return url.toString();
         } catch (Exception ignored) {
             return pairingUrl;
         }
@@ -1013,8 +1059,7 @@ public final class MainActivity extends Activity {
             if (pendingPairing != null && EndpointParser.belongsToBase(url, pendingPairing.baseUrl)
                     && !urlPathEndsWithPair(url)) {
                 pairingSucceeded();
-            }
-            if (pendingPairing == null) {
+            } else if (pendingPairing == null) {
                 for (String base : endpointBases) {
                     if (EndpointParser.belongsToBase(url, base)) {
                         currentBase = base;

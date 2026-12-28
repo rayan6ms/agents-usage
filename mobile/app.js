@@ -13,6 +13,7 @@ const revealedEmails = new Set();
 const armedResetCredits = new Map();
 let latestState = null;
 let lastSuccess = 0;
+let isUnpaired = false;
 let locallyRefreshing = false;
 let locallyResetting = false;
 let requestInFlight = false;
@@ -21,6 +22,7 @@ let refreshPollTimer = null;
 let refreshPollActive = false;
 let refreshPollAttempt = 0;
 let refreshPollSawBusy = false;
+let offlineRenderCounter = 0;
 
 
 function endpoint(path) { return new URL(`./${path}`, window.location.href); }
@@ -56,8 +58,12 @@ function scheduleRefreshPoll(delay = 250) {
   if (refreshPollTimer !== null) return;
   refreshPollTimer = setTimeout(async () => {
     refreshPollTimer = null;
+    const result = await loadState({quiet: true});
+    if (result === "busy") {
+      scheduleRefreshPoll(150);
+      return;
+    }
     refreshPollAttempt += 1;
-    await loadState({quiet: true});
     if (latestState?.refreshing === true || latestState?.reset_busy === true) refreshPollSawBusy = true;
     const stillBusy = latestState?.refreshing === true || latestState?.reset_busy === true;
     const continuePolling = refreshPollAttempt < 4 || refreshPollSawBusy;
@@ -93,10 +99,15 @@ function cacheState(state) {
 }
 
 function clearCachedState() {
+  stopRefreshPolling();
   try { localStorage.removeItem(STATE_CACHE_KEY); } catch (_) {}
+  isUnpaired = true;
   latestState = null;
-  lastSuccess = null;
+  lastSuccess = 0;
+  locallyRefreshing = false;
+  locallyResetting = false;
   accountsNode.innerHTML = '<div class="empty">This phone is no longer paired.</div>';
+  updatedNode.textContent = "This phone is not paired";
 }
 
 function currentServerTime() {
@@ -162,18 +173,23 @@ function sortedWindows(account) {
   return windows;
 }
 
-function windowLabel(window, long) {
-  if (window?.label) return window.label;
+function windowLabel(window, long, bucketName) {
+  if (window?.label && window.label.trim()) return window.label;
   const minutes = window?.duration_mins;
   if (minutes === 10080) return "Weekly";
   if (minutes === 300) return "5-hour";
-  if (minutes && minutes % 1440 === 0) return `${minutes / 1440}-day`;
-  if (minutes && minutes % 60 === 0) return `${minutes / 60}-hour`;
-  if (minutes) return `${minutes}-min`;
+  if (minutes > 0 && minutes % 1440 === 0) return minutes / 1440 === 7 ? "Weekly" : `${minutes / 1440}-day`;
+  if (minutes > 0 && minutes % 60 === 0) return `${minutes / 60}-hour`;
+  if (minutes > 0) return `${minutes}-min`;
+  if (bucketName) return bucketName;
   return long ? "Usage" : "Short";
 }
 
-function remaining(window) { return Math.max(0, Math.min(1, (100 - window.used_percent) / 100)); }
+function remaining(window) {
+  const used = Number(window?.used_percent);
+  if (!Number.isFinite(used)) return 0;
+  return Math.max(0, Math.min(1, (100 - used) / 100));
+}
 function percent(window) { return `${Math.round(remaining(window) * 100)}%`; }
 
 function countdown(timestamp, now) {
@@ -203,7 +219,8 @@ function resetText(timestamp, now) {
 
 function timerColor(window, now) {
   const left = Math.max(0, (window.resets_at || now) - now);
-  const maximum = (window.duration_mins ?? 10080) * 60;
+  const durationMins = window.duration_mins > 0 ? window.duration_mins : 10080;
+  const maximum = durationMins * 60;
   const minimum = maximum / 10;
   const redWeight = Math.max(0, Math.min(1, (left - minimum) / (maximum - minimum)));
   // Match desktop HSV saturation 0.78 and value 0.95 in CSS HSL.
@@ -211,17 +228,17 @@ function timerColor(window, now) {
 }
 
 function barColor(account, window, accountCount) {
-  if (latestState.usage_bar_color_mode === "remaining") return `hsl(${120 * remaining(window)} 78% 52%)`;
+  if (latestState.usage_bar_color_mode === "remaining") return `hsl(${120 * remaining(window)} 88.11% 57.95%)`;
   if (latestState.usage_bar_color_mode === "custom") return colorValue(latestState.usage_bar_custom_color);
   return accountCount <= 1 ? "#ffffff" : visibleUsageColor(account.color);
 }
 
-function limitHtml(account, window, showResetCounter, accountCount) {
+function limitHtml(account, window, showResetCounter, accountCount, isPrimary = false) {
   const showReset = showResetCounter && window.resets_at;
   const now = currentServerTime();
   const prefix = latestState.show_reset_clock_time ? " •&nbsp;&nbsp;" : " • resets in ";
   const reset = showReset ? `<span class="reset-text">${prefix}<span class="reset-timer ${latestState.color_reset_timers ? "colored" : ""}" style="--timer-color:${timerColor(window, now)}">${resetText(window.resets_at, now)}</span></span>` : "";
-  return `<div class="limit"><span class="limit-info${showReset ? " timed" : ""}"><span class="limit-label">${escapeHtml(windowLabel(window, false))}</span>${reset}</span><span class="bar"><span class="bar-fill" style="--remaining:${remaining(window)};--bar-color:${barColor(account, window, accountCount)}"></span></span><span class="percent">${percent(window)}</span></div>`;
+  return `<div class="limit"><span class="limit-info${showReset ? " timed" : ""}"><span class="limit-label">${escapeHtml(windowLabel(window, isPrimary, account.bucket_name))}</span>${reset}</span><span class="bar"><span class="bar-fill" style="--remaining:${remaining(window)};--bar-color:${barColor(account, window, accountCount)}"></span></span><span class="percent">${percent(window)}</span></div>`;
 }
 
 function expiryText(credit) {
@@ -248,11 +265,12 @@ function creditHtml(account, credit, allowReset, resetBusy) {
   return `<div class="credit${confirming ? " confirming" : ""}"><div class="credit-info"><div class="credit-title">${escapeHtml(credit.title)}</div><div class="credit-expiry">${escapeHtml(expiryText(credit))}</div></div>${actions}</div>`;
 }
 
-function accountHtml(account, accountCount, groupMember = false) {
+function accountHtml(account, accountCount, visibleProviderCounts, groupMember = false) {
   const windows = sortedWindows(account);
   const shortWindow = windows.length >= 2 ? windows[0] : null;
   const longWindow = windows.at(-1) || null;
-  const isExpanded = expandedOverrides.has(account.key) ? expandedOverrides.get(account.key) : account.expanded;
+  const stableId = account.id || String(account.key);
+  const isExpanded = expandedOverrides.has(stableId) ? expandedOverrides.get(stableId) : account.expanded;
   const alwaysShowResetCounter = latestState.always_show_reset_counter === true;
   const showBankedResets = latestState.show_banked_resets !== false;
   const allowBankedReset = latestState.allow_banked_reset === true && account.provider_id === "openai";
@@ -261,21 +279,22 @@ function accountHtml(account, accountCount, groupMember = false) {
   const pinShort = isExpanded && !!shortWindow;
   const detailWindows = windows.slice(0, -1).filter((_, index) => !(pinShort && index === 0));
   const hasDetails = !!shortWindow || detailWindows.length > 0 || !!longWindow?.resets_at || (showBankedResets && resetCountValue > 0);
-  const shownName = latestState.blur_names && !revealedNames.has(account.key) ? account.masked_display_name : account.display_name;
-  const shownEmail = latestState.blur_emails && !revealedEmails.has(account.key) ? account.masked_email : account.email;
+  const shownName = latestState.blur_names && !revealedNames.has(stableId) ? account.masked_display_name : account.display_name;
+  const shownEmail = latestState.blur_emails && !revealedEmails.has(stableId) ? account.masked_email : account.email;
   const planClass = account.plan_name ? ` plan-${account.plan_name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}` : "";
   const planBadge = latestState.show_plan_badges !== false && account.plan_name ? `<span class="plan-badge${planClass}" aria-label="${escapeHtml(account.plan_name)} plan">${escapeHtml(account.plan_name)}</span>` : "";
   const warningIcon = account.error ? `<span class="warning-icon" role="img" aria-label="Account warning: ${escapeHtml(account.error)}"></span>` : "";
-  const mainLimit = longWindow ? limitHtml(account, longWindow, isExpanded || alwaysShowResetCounter, accountCount) : `<div class="checking">${escapeHtml(account.error || "Checking usage…")}</div>`;
-  const pinned = pinShort ? limitHtml(account, shortWindow, isExpanded || alwaysShowResetCounter, accountCount) : "";
-  const detailLimits = isExpanded ? detailWindows.map(window => limitHtml(account, window, true, accountCount)).join("") : "";
+  const mainLimit = longWindow ? limitHtml(account, longWindow, isExpanded || alwaysShowResetCounter, accountCount, true) : `<div class="checking">${escapeHtml(account.error || "Checking usage…")}</div>`;
+  const pinned = pinShort ? limitHtml(account, shortWindow, isExpanded || alwaysShowResetCounter, accountCount, false) : "";
+  const detailLimits = isExpanded ? detailWindows.map(window => limitHtml(account, window, true, accountCount, false)).join("") : "";
   const resetCount = isExpanded && showBankedResets && resetCountValue ? `<div class="detail-line"><span>Reset credits</span><span>${resetCountValue} available</span></div>` : "";
   const credits = isExpanded && showBankedResets ? account.reset_credits.map(credit => creditHtml(account, credit, allowBankedReset, resetBusy)).join("") : "";
   const error = longWindow && account.error ? `<div class="error">${escapeHtml(account.error)}</div>` : "";
-  const showAccent = latestState.accounts.some(other => other.key !== account.key && other.provider_id === account.provider_id);
-  return `<article class="account${groupMember ? " group-member" : ""}" data-key="${account.key}" style="--account-color:${colorValue(account.color)}">
+  const showAccent = (visibleProviderCounts.get(account.provider_id) || 0) > 1;
+  const iconSrc = escapeHtml(endpoint(`provider-icons/${encodeURIComponent(account.provider_id)}`).toString());
+  return `<article class="account${groupMember ? " group-member" : ""}" data-id="${escapeHtml(stableId)}" style="--account-color:${colorValue(account.color)}">
     <div class="account-head">
-      <span class="provider-wrap"><img class="provider-mark" src="${endpoint(`provider-icons/${account.provider_id}`)}" alt="">${showAccent ? '<span class="accent-dot" aria-hidden="true"></span>' : ""}</span>
+      <span class="provider-wrap"><img class="provider-mark" src="${iconSrc}" alt="">${showAccent ? '<span class="accent-dot" aria-hidden="true"></span>' : ""}</span>
       <button class="identity-button" data-action="name" type="button">${escapeHtml(shownName)}</button>
       ${planBadge}
       ${warningIcon}
@@ -286,20 +305,27 @@ function accountHtml(account, accountCount, groupMember = false) {
   </article>`;
 }
 
-function groupHtml(group, accountCount) {
-  const expanded = expandedOverrides.has(`group-${group.key}`) ? expandedOverrides.get(`group-${group.key}`) : group.expanded;
+function isGroupExpanded(group) {
+  const groupId = group.id || `group-${group.key}`;
+  return expandedOverrides.has(groupId) ? expandedOverrides.get(groupId) : group.expanded;
+}
+
+function groupHtml(group, accountCount, visibleProviderCounts) {
+  const groupId = group.id || `group-${group.key}`;
+  const expanded = isGroupExpanded(group);
   const poolHtml = pool => {
     const segments = pool.segments.map(segment => {
+      const rem = Number.isFinite(segment.remaining) ? Math.max(0, Math.min(1, segment.remaining)) : 0;
       const color = latestState.usage_bar_color_mode === "custom" ? colorValue(latestState.usage_bar_custom_color)
-        : latestState.usage_bar_color_mode === "remaining" ? `hsl(${120 * Math.max(0, Math.min(1, segment.remaining))} 78% 52%)` : colorValue(segment.color);
-      return `<span class="bar-segment${segment.known ? "" : " unknown"}" role="img" aria-label="${escapeHtml(segment.label)}">${segment.known ? `<span style="width:${Math.max(0, Math.min(1, segment.remaining)) * 100}%;background:${color}"></span>` : ""}</span>`;
+        : latestState.usage_bar_color_mode === "remaining" ? `hsl(${120 * rem} 88.11% 57.95%)` : colorValue(segment.color);
+      return `<span class="bar-segment${segment.known ? "" : " unknown"}" role="img" aria-label="${escapeHtml(segment.label)}">${segment.known ? `<span style="width:${rem * 100}%;background:${color}"></span>` : ""}</span>`;
     }).join("");
     return `<div class="limit"><span class="limit-label">${escapeHtml(pool.label)}</span><span class="bar grouped" role="img" aria-label="${escapeHtml(pool.summary)} accounts with remaining quota">${segments}</span><span class="percent">${escapeHtml(pool.summary)}</span></div>`;
   };
   const pools = (expanded ? group.pools : group.pools.slice(0, 2)).map(poolHtml).join("");
   const warning = group.error ? `<span class="warning-icon" role="img" aria-label="${escapeHtml(group.error)}"></span>` : "";
-  const header = `<article class="account" data-group="${group.key}"><div class="account-head"><span class="provider-wrap"><svg class="provider-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4h6v6H4z M14 14h6v6h-6z M7 10v7h7 M10 7h7v7"/></svg></span><span class="identity-button">CLIProxyAPI</span>${warning}<span class="email-button">${escapeHtml(group.account_count)}</span><button class="details-button" type="button" data-action="group-details" aria-label="${expanded ? "Hide" : "Show"} CLIProxyAPI account details" aria-expanded="${expanded}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button></div>${pools || '<div class="checking">Quota unavailable · expand for account details</div>'}${group.error ? `<div class="error">${escapeHtml(group.error)}</div>` : ""}</article>`;
-  return header + (expanded ? group.member_keys.map(key => latestState.accounts.find(a => a.key === key)).filter(Boolean).map(a => accountHtml(a, accountCount, true)).join("") : "");
+  const header = `<article class="account" data-group-id="${escapeHtml(groupId)}"><div class="account-head"><span class="provider-wrap"><svg class="provider-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4h6v6H4z M14 14h6v6h-6z M7 10v7h7 M10 7h7v7"/></svg></span><span class="identity-button">CLIProxyAPI</span>${warning}<span class="email-button">${escapeHtml(group.account_count)}</span><button class="details-button" type="button" data-action="group-details" aria-label="${expanded ? "Hide" : "Show"} CLIProxyAPI account details" aria-expanded="${expanded}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button></div>${pools || '<div class="checking">Quota unavailable · expand for account details</div>'}${group.error ? `<div class="error">${escapeHtml(group.error)}</div>` : ""}</article>`;
+  return header + (expanded ? group.member_keys.map(key => latestState.accounts.find(a => a.key === key)).filter(Boolean).map(a => accountHtml(a, accountCount, visibleProviderCounts, true)).join("") : "");
 }
 
 function render() {
@@ -307,10 +333,30 @@ function render() {
   const groups = Array.isArray(latestState.groups) ? latestState.groups : [];
   const groupedKeys = new Set(groups.flatMap(group => group.member_keys));
   const hiddenKeys = new Set(latestState.hidden_account_keys || []);
+  const visibleProviderCounts = new Map();
+  let visibleRowCount = 0;
+  for (const account of latestState.accounts) {
+    const group = groups.find(g => g.key === account.key);
+    if (group) {
+      visibleRowCount += 1;
+      if (isGroupExpanded(group)) {
+        for (const memberKey of group.member_keys) {
+          const member = latestState.accounts.find(a => a.key === memberKey);
+          if (member) {
+            visibleRowCount += 1;
+            visibleProviderCounts.set(member.provider_id, (visibleProviderCounts.get(member.provider_id) || 0) + 1);
+          }
+        }
+      }
+    } else if (!groupedKeys.has(account.key) && !hiddenKeys.has(account.key)) {
+      visibleRowCount += 1;
+      visibleProviderCounts.set(account.provider_id, (visibleProviderCounts.get(account.provider_id) || 0) + 1);
+    }
+  }
   accountsNode.innerHTML = latestState.accounts.length ? latestState.accounts.map(account => {
     const group = groups.find(g => g.key === account.key);
-    if (group) return groupHtml(group, latestState.accounts.length);
-    return groupedKeys.has(account.key) || hiddenKeys.has(account.key) ? "" : accountHtml(account, latestState.accounts.length);
+    if (group) return groupHtml(group, visibleRowCount, visibleProviderCounts);
+    return groupedKeys.has(account.key) || hiddenKeys.has(account.key) ? "" : accountHtml(account, visibleRowCount, visibleProviderCounts);
   }).join("") : '<div class="empty">No tracked agent accounts were found.</div>';
   const busy = latestState.refreshing || locallyRefreshing;
   refreshButton.classList.toggle("busy", busy);
@@ -319,7 +365,7 @@ function render() {
 }
 
 async function loadState({quiet = false} = {}) {
-  if (requestInFlight) return;
+  if (requestInFlight) return "busy";
   requestInFlight = true;
   try {
     const response = await fetch(endpoint("api/state"), {cache:"no-store", credentials:"same-origin"});
@@ -330,6 +376,7 @@ async function loadState({quiet = false} = {}) {
     if (!response.ok) throw new Error(await httpError(response, "Desktop could not provide usage."));
     const state = await response.json();
     if (!validState(state)) throw new Error("Desktop returned an invalid usage update.");
+    isUnpaired = false;
     latestState = state;
     lastSuccess = Date.now();
     cacheState(latestState);
@@ -341,16 +388,20 @@ async function loadState({quiet = false} = {}) {
     statusNode.setAttribute("aria-label", "Connected to desktop");
     updatedNode.textContent = "Connected to desktop · updated just now";
     render();
+    return true;
   } catch (error) {
     statusNode.className = "live-status offline";
     statusNode.setAttribute("aria-label", "Desktop unavailable");
     noticeNode.textContent = error.message || "Desktop unavailable.";
     noticeNode.hidden = false;
-    if (!refreshPollActive) locallyRefreshing = false;
-    refreshButton.classList.remove("busy");
-    refreshButton.disabled = false;
+    if (!refreshPollActive) {
+      locallyRefreshing = false;
+      refreshButton.classList.remove("busy");
+      refreshButton.disabled = false;
+    }
     if (latestState) updatedNode.textContent = lastUpdateText("Desktop unavailable · last updated");
-    if (!quiet && !latestState) accountsNode.innerHTML = '<div class="empty">The desktop companion is unavailable.</div>';
+    if (!quiet && !latestState && !isUnpaired) accountsNode.innerHTML = '<div class="empty">The desktop companion is unavailable.</div>';
+    return false;
   } finally {
     requestInFlight = false;
   }
@@ -424,24 +475,24 @@ accountsNode.addEventListener("click", event => {
   const accountNode = event.target.closest(".account");
   if (!button || !accountNode || !latestState) return;
   if (button.dataset.action === "group-details") {
-    const group = latestState.groups?.find(item => item.key === Number(accountNode.dataset.group));
+    const groupId = accountNode.dataset.groupId;
+    const group = latestState.groups?.find(item => (item.id || `group-${item.key}`) === groupId);
     if (!group) return;
-    const key = `group-${group.key}`;
-    expandedOverrides.set(key, !(expandedOverrides.has(key) ? expandedOverrides.get(key) : group.expanded));
+    expandedOverrides.set(groupId, !isGroupExpanded(group));
     render();
     return;
   }
-  const key = Number(accountNode.dataset.key);
-  const account = latestState.accounts.find(item => item.key === key);
+  const stableId = accountNode.dataset.id;
+  const account = latestState.accounts.find(item => (item.id || String(item.key)) === stableId);
   if (!account) return;
   const action = button.dataset.action;
   if (action === "details") {
-    const nextExpanded = !(expandedOverrides.has(key) ? expandedOverrides.get(key) : account.expanded);
-    expandedOverrides.set(key, nextExpanded);
+    const nextExpanded = !(expandedOverrides.has(stableId) ? expandedOverrides.get(stableId) : account.expanded);
+    expandedOverrides.set(stableId, nextExpanded);
     if (!nextExpanded) armedResetCredits.delete(account.id);
   }
-  if (action === "name" && latestState.blur_names) revealedNames.has(key) ? revealedNames.delete(key) : revealedNames.add(key);
-  if (action === "email" && latestState.blur_emails) revealedEmails.has(key) ? revealedEmails.delete(key) : revealedEmails.add(key);
+  if (action === "name" && latestState.blur_names) revealedNames.has(stableId) ? revealedNames.delete(stableId) : revealedNames.add(stableId);
+  if (action === "email" && latestState.blur_emails) revealedEmails.has(stableId) ? revealedEmails.delete(stableId) : revealedEmails.add(stableId);
   if (action === "arm-reset") armedResetCredits.set(account.id, button.dataset.creditId || "__next__");
   if (action === "cancel-reset") armedResetCredits.delete(account.id);
   if (action === "confirm-reset") {
@@ -458,14 +509,22 @@ if (/AgentsUsageAndroid\//.test(navigator.userAgent)) {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") { resumedAt = Date.now(); return; }
-  loadState();
-  if (Date.now() - resumedAt > 30000) refreshUsageIfStale();
+  loadState().then(ok => {
+    if (ok === true && Date.now() - resumedAt > 30000) refreshUsageIfStale();
+  });
 });
 
 setInterval(() => {
-  if (!lastSuccess) return;
-  if (statusNode.classList.contains("offline")) updatedNode.textContent = lastUpdateText("Desktop unavailable · last updated");
-  else updatedNode.textContent = lastUpdateText("Connected to desktop · checked");
+  if (!lastSuccess || !latestState) return;
+  if (statusNode.classList.contains("offline")) {
+    updatedNode.textContent = lastUpdateText("Desktop unavailable · last updated");
+    // Keep offline quota-reset countdowns advancing every 15s from cached state.
+    offlineRenderCounter += 1;
+    if (offlineRenderCounter % 15 === 0) render();
+  } else {
+    offlineRenderCounter = 0;
+    updatedNode.textContent = lastUpdateText("Connected to desktop · checked");
+  }
 }, 1000);
 setInterval(() => { if (document.visibilityState === "visible") loadState({quiet:true}); }, 2500);
 
@@ -475,5 +534,5 @@ if (restoreCachedState()) {
   updatedNode.textContent = lastUpdateText("Last desktop update");
   render();
 }
-loadState().then(refreshUsageIfStale);
+loadState().then(ok => { if (ok === true) refreshUsageIfStale(); });
 if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("./sw.js");

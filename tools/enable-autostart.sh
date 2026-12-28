@@ -7,6 +7,7 @@ if [[ ! -x "$BIN" ]]; then
   exit 1
 fi
 mkdir -p "$HOME/.config/autostart"
-sed "s|@EXEC@|$BIN|g" "$ROOT/packaging/linux/agents-usage-autostart.desktop.in" > "$HOME/.config/autostart/agents-usage.desktop"
+BIN_ESCAPED="$(printf '%s' "$BIN" | sed -e 's/[\\&|]/\\&/g')"
+sed "s|@EXEC@|$BIN_ESCAPED|g" "$ROOT/packaging/linux/agents-usage-autostart.desktop.in" > "$HOME/.config/autostart/agents-usage.desktop"
 chmod 0644 "$HOME/.config/autostart/agents-usage.desktop"
 echo "Agents Usage autostart enabled."

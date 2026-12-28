@@ -2141,7 +2141,7 @@ export component MainWindow inherits Window {
                                 emphasized: root.update-state == "available";
                                 active: root.update-state != "updating" && root.update-state != "checking";
                                 clicked => {
-                                    if (root.update-state == "available" || root.update-state == "error") {
+                                    if (root.update-state == "available") {
                                         root.install-update-requested();
                                     } else {
                                         root.check-for-updates-requested();

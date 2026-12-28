@@ -171,7 +171,15 @@ impl SavedQuota {
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                 .map(|time| time.timestamp())
                 .or_else(|| {
-                    let seconds = bucket.get("reset_in_seconds")?.as_i64()?;
+                    let seconds = bucket
+                        .get("reset_in_seconds")
+                        .and_then(|v| {
+                            v.as_i64().or_else(|| {
+                                v.as_f64()
+                                    .filter(|n| n.is_finite() && *n >= 0.0)
+                                    .map(|n| n.min(i64::MAX as f64) as i64)
+                            })
+                        })?;
                     (seconds >= 0).then_some(())?;
                     now.checked_add(seconds)
                 })
@@ -211,9 +219,14 @@ impl SavedQuota {
 
     /// Parse T3 Code's non-secret provider status cache (`~/.t3/caches/*.json`)
     /// when it holds a live `usageLimits` snapshot for the Antigravity driver.
+    #[cfg(test)]
     fn parse_t3_cache(bytes: &[u8]) -> Option<Self> {
         let root: Value =
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok()?;
+        Self::parse_t3_cache_value(&root)
+    }
+
+    fn parse_t3_cache_value(root: &Value) -> Option<Self> {
         if root.get("driver").and_then(Value::as_str) != Some(ID) {
             return None;
         }
@@ -321,7 +334,7 @@ impl SavedQuota {
                     Some(RateWindow {
                         pool_id: None,
                         label: Some(label.into()),
-                        used_percent: (1.0 - window.remaining) * 100.0,
+                        used_percent: (1.0 - window.remaining.clamp(0.0, 1.0)) * 100.0,
                         duration_mins: Some(duration_mins),
                         resets_at: window.reset_at,
                     })
@@ -488,18 +501,99 @@ fn managed_executable(profile: &Path) -> Option<PathBuf> {
     None
 }
 
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn copy_secret_file_private(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+    let data = fs::read(source)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let result = (|| -> io::Result<()> {
+        let mut file = options.open(destination)?;
+        file.write_all(&data)?;
+        file.sync_all()
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(destination);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) = fs::set_permissions(destination, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(destination);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Remove any copied Antigravity OAuth tokens left behind in warm isolated homes
+/// after an unexpected crash, SIGTERM, or panic-abort.
+pub fn cleanup_stale_warm_tokens() {
+    let homes_dir = config::app_cache_dir().join("antigravity-homes");
+    let Ok(entries) = fs::read_dir(&homes_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let token_copy = entry
+            .path()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join(TOKEN_FILE);
+        if token_copy.is_file() {
+            let _ = fs::remove_file(&token_copy);
+        }
+    }
+}
+
 struct IsolatedCliHome(PathBuf);
 
 impl IsolatedCliHome {
     fn empty() -> io::Result<Self> {
         let root = std::env::temp_dir().join(format!("agents-usage-agy-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-        }
+        create_private_dir(&root)?;
         Ok(Self(root))
+    }
+
+    fn for_acp_profile(profile: &Path) -> io::Result<Self> {
+        let src_dir = profile.join(PROFILE_DIR);
+        let token_source = src_dir.join(TOKEN_FILE);
+        let settings_source = src_dir.join(SETTINGS_FILE);
+        if !token_source.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Antigravity profile token file not found",
+            ));
+        }
+        let guard = Self::empty()?;
+        let dst_dir = guard.0.join(PROFILE_DIR);
+        create_private_dir(&dst_dir)?;
+        if settings_source.is_file() {
+            let _ = copy_secret_file_private(&settings_source, &dst_dir.join(SETTINGS_FILE));
+        }
+        copy_secret_file_private(&token_source, &dst_dir.join(TOKEN_FILE))?;
+        Ok(guard)
     }
 
     #[cfg(test)]
@@ -513,14 +607,9 @@ impl IsolatedCliHome {
         }
         let guard = Self::empty()?;
         let cli_dir = guard.0.join(".gemini").join("antigravity-cli");
-        fs::create_dir_all(&cli_dir)?;
+        create_private_dir(&cli_dir)?;
         let token_copy = cli_dir.join(TOKEN_FILE);
-        fs::copy(&token_source, &token_copy)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(token_copy, fs::Permissions::from_mode(0o600))?;
-        }
+        copy_secret_file_private(&token_source, &token_copy)?;
         Ok(guard)
     }
 
@@ -562,23 +651,15 @@ impl WarmProfileCliHome {
         let lock = profile_home_lock(&canonical);
         let guard = lock.lock_owned().await;
 
+        let homes_parent = cache_root.join("antigravity-homes");
+        create_private_dir(&homes_parent)?;
         let key = sha256_hex(&canonical.to_string_lossy());
-        let root = cache_root.join("antigravity-homes").join(key);
-        fs::create_dir_all(&root)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-        }
+        let root = homes_parent.join(key);
+        create_private_dir(&root)?;
         let cli_dir = root.join(".gemini").join("antigravity-cli");
-        fs::create_dir_all(&cli_dir)?;
+        create_private_dir(&cli_dir)?;
         let token_copy = cli_dir.join(TOKEN_FILE);
-        fs::copy(&token_source, &token_copy)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&token_copy, fs::Permissions::from_mode(0o600))?;
-        }
+        copy_secret_file_private(&token_source, &token_copy)?;
         Ok(Self {
             root,
             token_copy,
@@ -668,17 +749,24 @@ fn scan_t3_cache_stamps(stamps: &[CacheFileStamp]) -> (HashMap<String, SavedQuot
     let mut by_profile: HashMap<String, SavedQuota> = HashMap::new();
     let mut newest_any: Option<SavedQuota> = None;
     for stamp in stamps {
-        let Ok(bytes) = fs::read(&stamp.path) else {
+        let mut bytes = Vec::new();
+        let Ok(file) = fs::File::open(&stamp.path) else {
             continue;
         };
+        if file.take(MAX_REPORT_BYTES + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() as u64 > MAX_REPORT_BYTES
+        {
+            continue;
+        }
         let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let Some(parsed) = SavedQuota::parse_t3_cache(stripped) else {
+        let Ok(root) = serde_json::from_slice::<Value>(stripped) else {
+            continue;
+        };
+        let Some(parsed) = SavedQuota::parse_t3_cache_value(&root) else {
             continue;
         };
         newest_any = SavedQuota::pick_fresher(newest_any, Some(parsed.clone()));
-        if let Ok(root) = serde_json::from_slice::<Value>(stripped)
-            && let Some(instance_id) = root.get("instanceId").and_then(Value::as_str)
-        {
+        if let Some(instance_id) = root.get("instanceId").and_then(Value::as_str) {
             let hash = sha256_hex(instance_id);
             let existing = by_profile.remove(&hash);
             if let Some(merged) = SavedQuota::pick_fresher(existing, Some(parsed)) {
@@ -736,9 +824,19 @@ pub fn watch_report(
 ) -> notify::Result<RecommendedWatcher> {
     fs::create_dir_all(directory).map_err(notify::Error::io)?;
     let directory = directory.canonicalize().map_err(notify::Error::io)?;
-    let report = directory.join(REPORT_FILE);
+    let report_name = std::ffi::OsStr::new(REPORT_FILE);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| match event {
-        Ok(event) if event.need_rescan() || !event.kind.is_access() && event.paths.contains(&report) => on_change(),
+        Ok(event)
+            if event.need_rescan()
+                || (!event.kind.is_access()
+                    && event.paths.iter().any(|path| {
+                        path.file_name().is_some_and(|name| {
+                            name == report_name || name.to_string_lossy().eq_ignore_ascii_case(REPORT_FILE)
+                        })
+                    })) =>
+        {
+            on_change()
+        }
         Err(_) => on_change(),
         _ => {}
     })?;
@@ -783,17 +881,16 @@ pub fn read_report() -> Option<SavedQuota> {
 }
 
 fn t3_cache_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(t3_home) = std::env::var_os("T3CODE_HOME").filter(|value| !value.is_empty()) {
-        dirs.push(PathBuf::from(t3_home).join("caches"));
+    if let Some(t3_home) = std::env::var_os("T3CODE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return vec![t3_home.join("caches")];
     }
-    if let Some(home) = discovery::user_home() {
-        let default_dir = home.join(".t3").join("caches");
-        if !dirs.contains(&default_dir) {
-            dirs.push(default_dir);
-        }
-    }
-    dirs
+    discovery::user_home()
+        .map(|home| vec![home.join(".t3").join("caches")])
+        .unwrap_or_default()
 }
 
 pub fn read_t3_cache() -> Option<SavedQuota> {
@@ -834,13 +931,27 @@ pub fn import_report(input: impl Read) -> Result<(), String> {
     report = report.with_fallback_metadata(previous.as_ref());
     // The official status hook may repeat a payload frequently while typing.
     // Avoid rewriting an unchanged snapshot or making it look freshly fetched.
+    // Full (100%) 5-hour buckets synthesize `saved_at + 300m` when reset_time is
+    // omitted, so normalize those synthetic timers before equality checks.
     if status_line && let Some(previous) = previous {
-        let received_at = report.saved_at;
-        report.saved_at = previous.saved_at;
-        if report == previous {
+        let normalize_synthetic = |quota: &SavedQuota| -> Vec<(String, f32, Option<i64>)> {
+            quota
+                .windows
+                .iter()
+                .map(|w| {
+                    let synthetic = matches!(w.id.as_str(), "gemini-5h" | "3p-5h")
+                        && w.remaining == 1.0
+                        && w.reset_at == Some(quota.saved_at.saturating_add(300 * 60));
+                    (w.id.clone(), w.remaining, if synthetic { None } else { w.reset_at })
+                })
+                .collect()
+        };
+        if report.email == previous.email
+            && report.plan == previous.plan
+            && normalize_synthetic(&report) == normalize_synthetic(&previous)
+        {
             return Ok(());
         }
-        report.saved_at = received_at;
     }
     write_report(&report)
 }
@@ -910,6 +1021,25 @@ enum CliCleanupGuard {
     None,
 }
 
+fn apply_isolated_home_env(command: &mut Command, home: &Path) {
+    command
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_STATE_HOME", home.join(".local").join("state"))
+        // Otherwise the standalone command can prefer the shared desktop keyring.
+        .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH_TTY");
+    #[cfg(target_os = "windows")]
+    command
+        .env("USERPROFILE", home)
+        .env("APPDATA", home.join("AppData").join("Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData").join("Local"));
+}
+
 async fn run_agy_usage_cli(
     executable: &Path,
     isolated_home: Option<&Path>,
@@ -943,26 +1073,20 @@ async fn run_agy_usage_cli(
         command.creation_flags(CREATE_NO_WINDOW);
     }
     if let Some(home) = isolated_home {
-        command
-            .env("HOME", home)
-            // Otherwise the standalone command can prefer the shared desktop keyring.
-            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
-            .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
-            .env_remove("SSH_CLIENT")
-            .env_remove("SSH_TTY");
-        #[cfg(target_os = "windows")]
-        command.env("USERPROFILE", home);
+        apply_isolated_home_env(&mut command, home);
     }
 
-    let outcome = tokio::time::timeout(CLI_REFRESH_TIMEOUT, async move {
-        let mut child = command.spawn()?;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
-        let stderr_task = tokio::spawn(read_bounded(stderr, 16 * 1024));
-        let mut stdout_reader = BufReader::new(stdout.take(MAX_REPORT_BYTES + 1));
+    let mut child = command
+        .spawn()
+        .map_err(|_| CliRefreshError::Failed("Could not run the Antigravity CLI.".into()))?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let stderr_task = tokio::spawn(read_bounded(stderr, 16 * 1024));
+    let mut stdout_reader = BufReader::new(stdout.take(MAX_REPORT_BYTES + 1));
+
+    let read_result = tokio::time::timeout(CLI_REFRESH_TIMEOUT, async {
         let mut stdout_buf = Vec::new();
         let mut line = Vec::new();
-
         loop {
             line.clear();
             let read = stdout_reader.read_until(b'\n', &mut line).await?;
@@ -986,38 +1110,67 @@ async fn run_agy_usage_cli(
                 && let Ok((report, _)) =
                     SavedQuota::parse(&stdout_buf, chrono::Utc::now().timestamp())
             {
-                tokio::spawn(async move {
-                    let _guard = cleanup_guard;
-                    let _stdout = stdout_reader;
-                    let _stderr = stderr_task;
-                    if tokio::time::timeout(CLI_SHUTDOWN_GRACE, child.wait())
-                        .await
-                        .is_err()
-                    {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                    }
-                });
                 return Ok::<_, io::Error>(Ok(report));
             }
         }
-
-        let status = child.wait().await?;
-        let stderr = stderr_task
-            .await
-            .unwrap_or_else(|_| Ok(Vec::new()))
-            .unwrap_or_default();
-        drop(cleanup_guard);
-        Ok(Err((status, stdout_buf, stderr)))
+        Ok(Err(stdout_buf))
     })
-    .await
-    .map_err(|_| CliRefreshError::Failed("Antigravity CLI timed out; showing the last update".into()))?
-    .map_err(|_| CliRefreshError::Failed("Could not run the Antigravity CLI.".into()))?;
+    .await;
 
-    let (status, stdout, stderr) = match outcome {
-        Ok(report) => return Ok(report),
-        Err(raw) => raw,
+    // Drop stdout_reader before waiting so the child can never deadlock on a full pipe.
+    drop(stdout_reader);
+
+    let stdout_or_report = match read_result {
+        Ok(Ok(Ok(report))) => {
+            tokio::spawn(async move {
+                let _guard = cleanup_guard;
+                let _stderr = stderr_task;
+                if tokio::time::timeout(CLI_SHUTDOWN_GRACE, child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+            });
+            return Ok(report);
+        }
+        Ok(Ok(Err(stdout_buf))) => stdout_buf,
+        Ok(Err(_)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(cleanup_guard);
+            return Err(CliRefreshError::Failed(
+                "Could not run the Antigravity CLI.".into(),
+            ));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(cleanup_guard);
+            return Err(CliRefreshError::Failed(
+                "Antigravity CLI timed out; showing the last update".into(),
+            ));
+        }
     };
+
+    let status = match tokio::time::timeout(CLI_SHUTDOWN_GRACE, child.wait()).await {
+        Ok(Ok(status)) => status,
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(cleanup_guard);
+            return Err(CliRefreshError::Failed(
+                "Antigravity CLI timed out; showing the last update".into(),
+            ));
+        }
+    };
+    let stderr = stderr_task
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()))
+        .unwrap_or_default();
+    drop(cleanup_guard);
+    let stdout = stdout_or_report;
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
@@ -1038,17 +1191,16 @@ async fn run_agy_usage_cli(
 }
 
 async fn fetch_t3_plan_tier(executable: &Path, profile: &Path) -> Option<String> {
+    let isolated = IsolatedCliHome::for_acp_profile(profile).ok()?;
+    let isolated_dir = isolated.path();
     let mut command = Command::new(executable);
     command
         .args(["acp", "--gemini-dir"])
-        .arg(profile)
+        .arg(isolated_dir)
         .args(["--app-data-dir", PROFILE_DIR, "--disable-telemetry"])
-        .current_dir(profile)
-        .env("GEMINI_HOME", profile)
-        .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
-        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
-        .env("BROWSER", "false")
+        .current_dir(isolated_dir)
+        .env("GEMINI_HOME", isolated_dir)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
         .env_remove("AGY_ADC_AUTH")
@@ -1061,6 +1213,9 @@ async fn fetch_t3_plan_tier(executable: &Path, profile: &Path) -> Option<String>
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    apply_isolated_home_env(&mut command, isolated_dir);
+    #[cfg(unix)]
+    command.env("BROWSER", "/bin/true");
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1094,9 +1249,11 @@ async fn fetch_t3_plan_tier(executable: &Path, profile: &Path) -> Option<String>
             let _ = stdin.flush().await;
             loop {
                 let line = lines.next_line().await.ok()??;
-                let response: Value = serde_json::from_str(&line).ok()?;
+                let Ok(response) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
                 if response.get("id").and_then(Value::as_u64) == Some(id) {
-                    if response.get("error").is_some() {
+                    if response.get("error").is_some_and(|v| !v.is_null()) {
                         return None;
                     }
                     if id == 2 {
@@ -1124,6 +1281,7 @@ async fn fetch_t3_plan_tier(executable: &Path, profile: &Path) -> Option<String>
     drop(stdin);
     let _ = child.kill().await;
     let _ = child.wait().await;
+    drop(isolated);
     tier
 }
 
@@ -1149,7 +1307,8 @@ pub async fn read_t3_account(
         && let Some(mut cached) = read_t3_cache_for_profile(profile)
     {
         let now = chrono::Utc::now().timestamp();
-        if now.saturating_sub(cached.saved_at) <= T3_CACHE_FRESH_SECS
+        if cached.saved_at <= now
+            && now.saturating_sub(cached.saved_at) <= T3_CACHE_FRESH_SECS
             && previous_fetched_at.is_none_or(|prev| cached.saved_at >= prev)
         {
             cached.email = Some(email);
@@ -1169,11 +1328,15 @@ pub async fn read_t3_account(
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            let isolated = WarmProfileCliHome::prepare(profile).await.map_err(|_| {
-                ProviderError::Message(
-                    "Could not prepare isolated Antigravity CLI environment".into(),
-                )
-            })?;
+            let isolated = match WarmProfileCliHome::prepare(profile).await {
+                Ok(isolated) => isolated,
+                Err(_) => {
+                    last_error = Some(CliRefreshError::Failed(
+                        "Could not prepare isolated Antigravity CLI environment".into(),
+                    ));
+                    break;
+                }
+            };
             let isolated_path = isolated.path().to_path_buf();
             let output = run_agy_usage_cli(
                 &executable,
@@ -1211,9 +1374,11 @@ pub async fn read_t3_account(
     };
 
     // Only fall back to T3 Code's local cache when it is strictly newer than
-    // what we already display; otherwise an older cached reading would regress
-    // remaining quota upward when the live CLI fails or times out.
-    if let Some(mut cached) = read_t3_cache_for_profile(profile)
+    // what we already display, and never hide explicit AuthRequired/UpdateRequired errors.
+    if !matches!(
+        cli_error,
+        CliRefreshError::AuthRequired | CliRefreshError::UpdateRequired
+    ) && let Some(mut cached) = read_t3_cache_for_profile(profile)
         && previous_fetched_at.is_none_or(|prev| cached.saved_at > prev)
     {
         cached.email = Some(email);
@@ -1261,15 +1426,20 @@ pub async fn refresh_live(previous: Option<SavedQuota>) -> Option<Result<SavedQu
             match run_agy_usage_cli(&executable, None, &working_dir, cleanup_guard).await {
                 Ok(parsed) => {
                     let report = parsed.with_fallback_metadata(fallback_meta);
-                    let Ok(_lock) = report_lock() else {
-                        return Some(Err("Could not lock the Antigravity report.".into()));
-                    };
-                    let current = read_report();
-                    // An import or clear can arrive while the CLI runs.
-                    if current != saved {
-                        return current.map(Ok);
-                    }
-                    return Some(write_report(&report).map(|()| report));
+                    let saved_before = saved.clone();
+                    return tokio::task::spawn_blocking(move || {
+                        let Ok(_lock) = report_lock() else {
+                            return Some(Err("Could not lock the Antigravity report.".into()));
+                        };
+                        let current = read_report();
+                        // An import or clear can arrive while the CLI runs.
+                        if current != saved_before {
+                            return current.map(Ok);
+                        }
+                        Some(write_report(&report).map(|()| report))
+                    })
+                    .await
+                    .unwrap_or_else(|_| Some(Err("Could not save the Antigravity report.".into())));
                 }
                 Err(error) => error,
             }
@@ -1277,8 +1447,20 @@ pub async fn refresh_live(previous: Option<SavedQuota>) -> Option<Result<SavedQu
         None => CliRefreshError::NotFound,
     };
 
-    if let Some(t3_cache) = read_t3_cache() {
-        let merged = SavedQuota::pick_fresher(saved.or(previous), Some(t3_cache))?;
+    // Never hide AuthRequired or UpdateRequired behind a stale T3 cache;
+    // only adopt a T3 cache when CLI is absent or the cache is strictly fresher
+    // than what we already hold.
+    let existing = saved.or(previous);
+    if !matches!(
+        cli_error,
+        CliRefreshError::AuthRequired | CliRefreshError::UpdateRequired
+    ) && let Some(t3_cache) = read_t3_cache()
+        && (matches!(cli_error, CliRefreshError::NotFound)
+            || existing
+                .as_ref()
+                .is_none_or(|prev| t3_cache.saved_at > prev.saved_at))
+    {
+        let merged = SavedQuota::pick_fresher(existing, Some(t3_cache))?;
         return Some(Ok(merged));
     }
 
@@ -1297,7 +1479,11 @@ pub async fn refresh_live(previous: Option<SavedQuota>) -> Option<Result<SavedQu
 pub fn report_covered_by_t3(config: &AppConfig, report: &SavedQuota) -> bool {
     let mut t3_emails = HashSet::new();
     for account in &config.accounts {
-        if account.provider_id != ID || is_manual_home(&account.home) {
+        if account.provider_id != ID
+            || is_manual_home(&account.home)
+            || !account.enabled
+            || !is_t3_profile(&account.home)
+        {
             continue;
         }
         if let Some(email) = account
@@ -1544,7 +1730,17 @@ mod tests {
 
     #[test]
     fn set_quota_never_overwrites_t3_profiles_and_suppresses_covered_manual_reports() {
-        let t3_home = PathBuf::from("/tmp/t3/userdata/providers/antigravity/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let root = std::env::temp_dir().join(format!("agents-usage-t3-cover-{}", uuid::Uuid::new_v4()));
+        let t3_home = root.join("userdata/providers/antigravity/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let acp = t3_home.join(PROFILE_DIR);
+        fs::create_dir_all(&acp).unwrap();
+        fs::write(acp.join(SETTINGS_FILE), json!({"auth": {"type": "oauth-personal"}}).to_string()).unwrap();
+        fs::write(
+            acp.join(TOKEN_FILE),
+            json!({"auth_method": "consumer", "id_token_email": "user@example.com"}).to_string(),
+        )
+        .unwrap();
+
         let mut config = AppConfig {
             accounts: vec![crate::config::AccountPreference {
                 provider_id: ID.into(),
@@ -1560,7 +1756,7 @@ mod tests {
             plan: Some("Google AI Pro".into()),
             saved_at: 100,
         };
-        set_quota(&mut config, Some(covered));
+        set_quota(&mut config, Some(covered.clone()));
         assert!(config.antigravity_report.is_none());
         assert_eq!(config.accounts.len(), 1);
         assert_eq!(config.accounts[0].home, t3_home);
@@ -1586,6 +1782,18 @@ mod tests {
         assert_eq!(config.accounts.len(), 2);
         assert_eq!(config.accounts[0].home, t3_home);
         assert!(is_manual_home(&config.accounts[1].home));
+
+        // Disabling or removing the T3 profile allows a manual report for that email again.
+        config.antigravity_report = None;
+        config.accounts[0].enabled = false;
+        set_quota(&mut config, Some(covered.clone()));
+        assert!(config.antigravity_report.is_some());
+
+        config.antigravity_report = None;
+        config.accounts[0].enabled = true;
+        fs::remove_dir_all(&root).unwrap();
+        set_quota(&mut config, Some(covered));
+        assert!(config.antigravity_report.is_some());
     }
 
     #[tokio::test]

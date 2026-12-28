@@ -27,17 +27,20 @@ cp -a %{_stage}/. %{buildroot}/
 %doc %{_defaultdocdir}/agents-usage/
 
 %changelog
-* Thu Aug 20 2026 Agents Usage maintainers <local@agents-usage.invalid> - @VERSION@-1
+* Mon Dec 28 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - @VERSION@-1
+- Release Agents Usage @VERSION@.
+
+* Thu Aug 20 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - 0.2.6-1
 - Add usage-bar color modes and improve startup refresh and countdown stability.
 
-* Wed Aug 19 2026 Agents Usage maintainers <local@agents-usage.invalid> - @VERSION@-1
+* Wed Aug 19 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - 0.2.5-1
 - Improve popup dismissal, cached-startup feedback, and compact provider rendering.
 
-* Wed Aug 19 2026 Agents Usage maintainers <local@agents-usage.invalid> - @VERSION@-1
+* Wed Aug 19 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - 0.2.4-1
 - Improve refresh responsiveness, restore cached usage, and expand display settings.
 
-* Mon Aug 17 2026 Agents Usage maintainers <local@agents-usage.invalid> - @VERSION@-1
+* Mon Aug 17 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - 0.2.3-1
 - Improve refresh latency and persist expanded usage details.
 
-* Sun Aug 16 2026 Agents Usage maintainers <local@agents-usage.invalid> - @VERSION@-1
+* Sun Aug 16 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - 0.2.2-1
 - Fix launcher activation, popup sizing, refresh edge cases, and add KDE tray support.

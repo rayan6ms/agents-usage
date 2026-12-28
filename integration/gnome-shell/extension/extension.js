@@ -17,6 +17,9 @@ export default class AgentsUsageExtension extends Extension {
     enable() {
         this._heldPanels = [];
         this._visibilityPollId = 0;
+        this._visibilityPollInFlight = false;
+        this._destroyed = false;
+        this._cancellable = new Gio.Cancellable();
 
         this._indicator = new PanelMenu.Button(0.5, this.metadata.name, false);
         this._indicator.visible = false;
@@ -30,7 +33,7 @@ export default class AgentsUsageExtension extends Extension {
         this._indicator.menu.addAction('Open', async () => {
             try {
                 const visible = await this._callWithGeometry('OpenAt');
-                this._syncPanelHold(visible);
+                if (!this._destroyed) this._syncPanelHold(visible);
             } catch (error) { this._reportError(error); }
         });
         this._indicator.menu.addAction('Refresh', () => {
@@ -39,7 +42,7 @@ export default class AgentsUsageExtension extends Extension {
         this._indicator.menu.addAction('Settings', async () => {
             try {
                 const visible = await this._callWithGeometry('OpenSettingsAt');
-                this._syncPanelHold(visible);
+                if (!this._destroyed) this._syncPanelHold(visible);
             } catch (error) { this._reportError(error); }
         });
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -50,20 +53,24 @@ export default class AgentsUsageExtension extends Extension {
 
         Main.panel.addToStatusArea(this.uuid, this._indicator);
 
-        // Preserve the product's intentional left-click popover / right-click menu split.
+        // Preserve the product's intentional left-click popover / right-click menu split,
+        // while keeping touchscreen taps working via touch-event.
         this._indicator._clickGesture?.set_enabled(false);
         this._buttonPressId = this._indicator.connect('button-press-event', (_actor, event) => {
             const button = event.get_button();
             if (button === Clutter.BUTTON_PRIMARY) {
-                if (this._indicator.menu.isOpen)
-                    this._indicator.menu.close();
-                this._callWithGeometry('ToggleAt')
-                    .then(visible => this._syncPanelHold(visible))
-                    .catch(error => this._reportError(error));
+                this._togglePrimary();
                 return Clutter.EVENT_STOP;
             }
             if (button === Clutter.BUTTON_SECONDARY) {
                 this._indicator.menu.toggle();
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+        this._touchEventId = this._indicator.connect('touch-event', (_actor, event) => {
+            if (event.type() === Clutter.EventType.TOUCH_BEGIN) {
+                this._togglePrimary();
                 return Clutter.EVENT_STOP;
             }
             return Clutter.EVENT_PROPAGATE;
@@ -73,10 +80,10 @@ export default class AgentsUsageExtension extends Extension {
             Gio.BusType.SESSION,
             SERVICE,
             Gio.BusNameWatcherFlags.NONE,
-            () => { if (this._indicator) this._indicator.visible = true; },
+            () => { if (!this._destroyed && this._indicator) this._indicator.visible = true; },
             () => {
                 this._releaseDashToPanel();
-                if (this._indicator) {
+                if (!this._destroyed && this._indicator) {
                     this._indicator.menu.close();
                     this._indicator.visible = false;
                 }
@@ -84,7 +91,19 @@ export default class AgentsUsageExtension extends Extension {
         );
     }
 
+    _togglePrimary() {
+        if (this._destroyed || !this._indicator) return;
+        if (this._indicator.menu.isOpen)
+            this._indicator.menu.close();
+        this._callWithGeometry('ToggleAt')
+            .then(visible => { if (!this._destroyed) this._syncPanelHold(visible); })
+            .catch(error => this._reportError(error));
+    }
+
     disable() {
+        this._destroyed = true;
+        this._cancellable?.cancel();
+        this._cancellable = null;
         this._releaseDashToPanel();
         if (this._nameWatchId) {
             Gio.bus_unwatch_name(this._nameWatchId);
@@ -93,6 +112,10 @@ export default class AgentsUsageExtension extends Extension {
         if (this._indicator && this._buttonPressId) {
             this._indicator.disconnect(this._buttonPressId);
             this._buttonPressId = 0;
+        }
+        if (this._indicator && this._touchEventId) {
+            this._indicator.disconnect(this._touchEventId);
+            this._touchEventId = 0;
         }
         this._indicator?.destroy();
         this._indicator = null;
@@ -132,7 +155,7 @@ export default class AgentsUsageExtension extends Extension {
     async _callBool(method, params) {
         const result = await Gio.DBus.session.call(
             SERVICE, PATH, IFACE, method, params, new GLib.VariantType('(b)'),
-            Gio.DBusCallFlags.NONE, 1500, null,
+            Gio.DBusCallFlags.NONE, 1500, this._cancellable,
         );
         const unpacked = result.deep_unpack();
         return Boolean(unpacked[0]);
@@ -141,7 +164,7 @@ export default class AgentsUsageExtension extends Extension {
     async _call(method, params) {
         await Gio.DBus.session.call(
             SERVICE, PATH, IFACE, method, params, null,
-            Gio.DBusCallFlags.NONE, 1500, null,
+            Gio.DBusCallFlags.NONE, 1500, this._cancellable,
         );
     }
 
@@ -164,7 +187,7 @@ export default class AgentsUsageExtension extends Extension {
     }
 
     _holdDashToPanel() {
-        if (this._heldPanels.length)
+        if (this._destroyed || this._heldPanels.length)
             return;
         const panels = this._candidateDashToPanelPanels();
         for (const panel of panels) {
@@ -187,6 +210,7 @@ export default class AgentsUsageExtension extends Extension {
             catch (_) {}
         }
         this._heldPanels = [];
+        this._visibilityPollInFlight = false;
         if (this._visibilityPollId) {
             GLib.Source.remove(this._visibilityPollId);
             this._visibilityPollId = 0;
@@ -194,6 +218,8 @@ export default class AgentsUsageExtension extends Extension {
     }
 
     _syncPanelHold(visible) {
+        if (this._destroyed)
+            return;
         if (visible)
             this._holdDashToPanel();
         else
@@ -201,20 +227,34 @@ export default class AgentsUsageExtension extends Extension {
     }
 
     _startVisibilityPoll() {
-        if (this._visibilityPollId)
+        if (this._destroyed || this._visibilityPollId)
             return;
         this._visibilityPollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+            if (this._destroyed || !this._heldPanels.length) {
+                this._visibilityPollId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            if (this._visibilityPollInFlight)
+                return GLib.SOURCE_CONTINUE;
+            this._visibilityPollInFlight = true;
             this._callBool('IsVisible', null)
                 .then(visible => {
-                    if (!visible)
+                    this._visibilityPollInFlight = false;
+                    if (!this._destroyed && !visible)
                         this._releaseDashToPanel();
                 })
-                .catch(() => this._releaseDashToPanel());
+                .catch(() => {
+                    this._visibilityPollInFlight = false;
+                    if (!this._destroyed)
+                        this._releaseDashToPanel();
+                });
             return this._heldPanels.length ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
         });
     }
 
     _reportError(error) {
+        if (this._destroyed || error?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+            return;
         if (error instanceof Gio.DBusError)
             Gio.DBusError.strip_remote_error(error);
         console.error(`[Agents Usage] ${error}`);

@@ -2,6 +2,8 @@
 <component type="desktop-application">
   <id>io.github.agentsusagetray.AgentsUsage</id>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <url type="homepage">https://github.com/rayan6ms/agents-usage</url>
   <name>Agents Usage</name>
   <summary>View coding-agent account usage</summary>
   <description>
@@ -12,6 +14,21 @@
     <binary>agents-usage</binary>
   </provides>
   <releases>
+    <release version="0.6.3" date="2026-12-24">
+      <description>
+        <p>Adds optional banked reset redemption from the phone companion, hides empty Antigravity Claude/GPT rows cleanly, and improves reset-clock and updater reliability.</p>
+      </description>
+    </release>
+    <release version="0.6.0" date="2026-12-17">
+      <description>
+        <p>Adds multi-profile T3 Code Antigravity support, direct pooled HTTPS Codex reads, reset clock display options, and in-app self-updates.</p>
+      </description>
+    </release>
+    <release version="0.5.0" date="2026-10-01">
+      <description>
+        <p>Adds local CLIProxyAPI discovery and grouped pool bars across desktop and phone.</p>
+      </description>
+    </release>
     <release version="0.4.12" date="2026-09-04">
       <description>
         <p>Centers compact account-name fields, balances settings gutters, deepens account-card surfaces, and smooths checked switches.</p>

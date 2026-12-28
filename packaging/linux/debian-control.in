@@ -3,8 +3,8 @@ Version: @VERSION@
 Section: utils
 Priority: optional
 Architecture: @DEB_ARCH@
-Maintainer: Agents Usage maintainers <local@agents-usage.invalid>
-Depends: libc6, libfontconfig1, libfreetype6
+Maintainer: Rayan Medeiros Souza <rayan6ms@gmail.com>
+Depends: libc6, libfontconfig1, libfreetype6, libx11-6, libx11-xcb1, libxkbcommon0, libxkbcommon-x11-0
 Description: Lightweight coding-agent account usage tray utility
  Agents Usage is a compact GNOME/KDE tray utility for viewing usage across
  supported coding-agent accounts through their installed CLIs and quota services.

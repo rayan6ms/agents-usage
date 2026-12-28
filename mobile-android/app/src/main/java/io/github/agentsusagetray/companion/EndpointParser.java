@@ -140,9 +140,16 @@ final class EndpointParser {
             if (!lower(url.getScheme()).equals(lower(base.getScheme()))) return false;
             if (url.getRawAuthority() == null || base.getRawAuthority() == null
                     || !url.getRawAuthority().equalsIgnoreCase(base.getRawAuthority())) return false;
-            String urlPath = url.getRawPath() == null ? "/" : url.getRawPath();
+            String rawPath = url.getRawPath() == null ? "/" : url.getRawPath();
             String basePath = base.getRawPath() == null ? "/" : base.getRawPath();
-            return urlPath.startsWith(basePath);
+            if (rawPath.toLowerCase(Locale.ROOT).contains("%2e") || rawPath.contains("//")) {
+                return false;
+            }
+            String normalizedPath = url.normalize().getRawPath();
+            if (normalizedPath == null || !rawPath.equals(normalizedPath)) {
+                return false;
+            }
+            return rawPath.startsWith(basePath);
         } catch (URISyntaxException error) {
             return false;
         }
@@ -215,6 +222,9 @@ final class EndpointParser {
         int[] result = new int[4];
         for (int index = 0; index < parts.length; index++) {
             if (parts[index].isEmpty() || !parts[index].matches("[0-9]{1,3}")) return null;
+            // Reject leading zeros: Chromium WHATWG URL parser interprets them as octal,
+            // which could allow cleartext HTTP to a public IPv4 address.
+            if (parts[index].length() > 1 && parts[index].startsWith("0")) return null;
             try {
                 result[index] = Integer.parseInt(parts[index]);
             } catch (NumberFormatException error) {

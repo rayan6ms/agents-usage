@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
-    #[serde(default = "schema_version")]
+    #[serde(default = "legacy_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub blur_emails: bool,
@@ -113,8 +113,18 @@ impl Default for MobileConfig {
 impl MobileConfig {
     pub fn allows_lan(&self) -> bool {
         self.allow_lan
-            .unwrap_or(!matches!(self.bind.as_str(), "127.0.0.1" | "::1" | "localhost"))
+            .unwrap_or_else(|| !is_loopback_bind(&self.bind))
     }
+}
+
+pub fn is_loopback_bind(bind: &str) -> bool {
+    let trimmed = bind.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,6 +187,7 @@ impl UsageBarColorMode {
 
 fn default_usage_bar_custom_color() -> String { "#27bfce".into() }
 
+fn legacy_schema_version() -> u32 { 1 }
 fn schema_version() -> u32 { 3 }
 
 pub fn migrate_display_preferences(config: &mut AppConfig) -> bool {
@@ -242,13 +253,13 @@ fn default_provider_id() -> String { "openai".into() }
 pub fn app_config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(value) = std::env::var_os("APPDATA") {
+        if let Some(value) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             return PathBuf::from(value).join("Agents Usage");
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
@@ -257,10 +268,14 @@ pub fn app_config_dir() -> PathBuf {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        if let Some(value) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(value).join("agents-usage");
+        if let Some(value) = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return value.join("agents-usage");
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(home).join(".config").join("agents-usage");
         }
     }
@@ -270,13 +285,13 @@ pub fn app_config_dir() -> PathBuf {
 pub fn app_cache_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(value) = std::env::var_os("LOCALAPPDATA") {
+        if let Some(value) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             return PathBuf::from(value).join("Agents Usage");
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(home)
                 .join("Library")
                 .join("Caches")
@@ -285,32 +300,36 @@ pub fn app_cache_dir() -> PathBuf {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        if let Some(value) = std::env::var_os("XDG_CACHE_HOME") {
-            return PathBuf::from(value).join("agents-usage");
+        if let Some(value) = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return value.join("agents-usage");
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(home).join(".cache").join("agents-usage");
         }
     }
-    std::env::temp_dir().join("agents-usage-cache")
+    app_config_dir().join("cache")
 }
 
 pub fn config_path() -> PathBuf { app_config_dir().join("config.toml") }
 pub fn pending_reset_path() -> PathBuf { app_config_dir().join("pending-reset.json") }
 pub fn usage_cache_path() -> PathBuf { app_config_dir().join("usage-cache.json") }
 
-pub fn load() -> AppConfig {
+pub fn try_load() -> io::Result<AppConfig> {
     let path = config_path();
     match fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
+        Ok(text) => Ok(toml::from_str(&text).unwrap_or_else(|error| {
             eprintln!("settings: could not parse {}: {error}", path.display());
             preserve_invalid_file(&path, "config");
             AppConfig::default()
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => AppConfig::default(),
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AppConfig::default()),
         Err(error) => {
             eprintln!("settings: could not read {}: {error}", path.display());
-            AppConfig::default()
+            Err(error)
         }
     }
 }
@@ -399,7 +418,9 @@ pub fn clear_pending_reset() -> io::Result<()> {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
@@ -422,8 +443,11 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     match replace_file(&tmp, path) {
         Ok(()) => {
             #[cfg(unix)]
-            if let Some(parent) = path.parent() {
-                fs::File::open(parent)?.sync_all()?;
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && let Ok(dir) = fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
             }
             Ok(())
         }
@@ -465,7 +489,8 @@ fn preserve_invalid_file(path: &Path, label: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_secs())
         .unwrap_or(0);
-    let backup = path.with_extension(format!("invalid-{suffix}"));
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let backup = path.with_extension(format!("invalid-{suffix}-{}", &unique[..8]));
     match fs::rename(path, &backup) {
         Ok(()) => eprintln!(
             "settings: preserved invalid {label} as {}",

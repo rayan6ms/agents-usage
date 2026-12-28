@@ -6,6 +6,8 @@
   <string>Agents Usage</string>
   <key>CFBundleExecutable</key>
   <string>agents-usage</string>
+  <key>CFBundleIconFile</key>
+  <string>AgentsUsage</string>
   <key>CFBundleIdentifier</key>
   <string>io.github.agentsusagetray.AgentsUsage</string>
   <key>CFBundleInfoDictionaryVersion</key>
