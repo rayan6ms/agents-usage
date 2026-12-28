@@ -486,15 +486,18 @@ mod tests {
         assert_eq!(configured_auth_dir(&path, &root), None);
         fs::write(&path, "auth-dir: './relative-to-proxy-working-directory'\n").unwrap();
         assert_eq!(configured_auth_dir(&path, &root), None);
-        fs::write(&path, "auth-dir: \"/tmp/proxy-auth\"\n").unwrap();
-        assert_eq!(configured_auth_dir(&path, &root), Some(PathBuf::from("/tmp/proxy-auth")));
+        let abs = root.join("proxy-auth");
+        let abs_yaml = abs.to_string_lossy().replace('\\', "/");
+        let abs_expected = PathBuf::from(&abs_yaml);
+        fs::write(&path, format!("auth-dir: \"{abs_yaml}\"\n")).unwrap();
+        assert_eq!(configured_auth_dir(&path, &root), Some(abs_expected.clone()));
         // Quotes/apostrophes inside trailing comments and tab comments must not corrupt the path.
         fs::write(&path, "auth-dir: '~/proxy auths' # user's proxy auths\n").unwrap();
         assert_eq!(configured_auth_dir(&path, &root), Some(root.join("proxy auths")));
-        fs::write(&path, "auth-dir: \"/tmp/proxy-auth\" # \"prod\"\n").unwrap();
-        assert_eq!(configured_auth_dir(&path, &root), Some(PathBuf::from("/tmp/proxy-auth")));
-        fs::write(&path, "\u{FEFF}auth-dir: /tmp/proxy-auth\t# comment\n").unwrap();
-        assert_eq!(configured_auth_dir(&path, &root), Some(PathBuf::from("/tmp/proxy-auth")));
+        fs::write(&path, format!("auth-dir: \"{abs_yaml}\" # \"prod\"\n")).unwrap();
+        assert_eq!(configured_auth_dir(&path, &root), Some(abs_expected.clone()));
+        fs::write(&path, format!("\u{FEFF}auth-dir: {abs_yaml}\t# comment\n")).unwrap();
+        assert_eq!(configured_auth_dir(&path, &root), Some(abs_expected));
         fs::remove_dir_all(root).unwrap();
     }
 
