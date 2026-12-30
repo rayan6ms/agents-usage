@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.4 — 2026-12-29
+
+- Redesign the mobile companion for full-bleed phone screens with a working sticky header (`overflow: clip`), full-width pill usage bars, 44px touch targets, WCAG AA contrast, desktop-connections icon, and honest provider-freshness status in the footer.
+- Fix reset countdown separator spacing, round ≥24h countdowns to the nearest hour with short weekdays on multi-day reset clocks (e.g. `6d0h (Mon 8:39pm)`), and keep 100% unused window timers neutral instead of red across desktop and mobile.
+- Keep distinguishing first/last characters when privacy-masking longer account names and emails, and add distinct badge colors for Google AI Pro, Ultra, and Plus plans.
+- Include security, reliability, UI, mobile, and packaging fixes across subsystems.
+
 ## 0.6.3 — 2026-12-24
 
 - Run up to six Antigravity CLI profile refreshes in parallel (prioritized ahead of fast HTTPS providers) and return quota as soon as the complete JSON payload arrives on stdout while reaping CLI shutdown cleanly in the background.

@@ -27,7 +27,7 @@ cp -a %{_stage}/. %{buildroot}/
 %doc %{_defaultdocdir}/agents-usage/
 
 %changelog
-* Mon Dec 28 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - @VERSION@-1
+* Tue Dec 29 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - @VERSION@-1
 - Release Agents Usage @VERSION@.
 
 * Thu Aug 20 2026 Rayan Medeiros Souza <rayan6ms@gmail.com> - 0.2.6-1
