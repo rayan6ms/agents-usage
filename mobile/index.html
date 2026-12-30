@@ -14,13 +14,22 @@
   <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-  <main class="app-shell" aria-live="polite">
+  <main class="app-shell">
     <header class="app-header">
       <img class="bot-icon" src="./icon.svg" alt="">
-      <h1>Agents usage</h1>
-      <span id="live-status" class="live-status" aria-label="Connection status"></span>
+      <div class="header-title">
+        <h1>Agents Usage</h1>
+        <p class="header-subtitle">
+          <span id="live-status" class="live-status" role="status">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-status-text">Connecting</span>
+          </span>
+          <span class="subtitle-sep" aria-hidden="true">·</span>
+          <span>Quota remaining</span>
+        </p>
+      </div>
       <button id="connections" class="icon-button" type="button" aria-label="Manage desktop connections" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M10 14v6"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
       </button>
       <button id="refresh" class="icon-button" type="button" aria-label="Refresh usage">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.1 6.6L3 16m0 0v5m0-5h5M3 12A9 9 0 0 1 18.1 5.4L21 8m0 0V3m0 5h-5"/></svg>

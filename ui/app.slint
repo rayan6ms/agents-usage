@@ -92,14 +92,14 @@ export struct QrCell {
 component AccentDot inherits Rectangle {
     in property <color> accent;
     background: root.accent;
-    border-color: Palette.border;
-    border-width: 1px;
+    border-color: Palette.background;
+    border-width: 1.5px;
     border-radius: root.width / 2;
 }
 
 component PlanBadge inherits Rectangle {
     in property <string> text;
-    width: min(78px, max(32px, badge-text.preferred-width + 12px));
+    width: min(96px, max(32px, badge-text.preferred-width + 12px));
     height: 22px;
     background: transparent;
 
@@ -108,6 +108,9 @@ component PlanBadge inherits Rectangle {
         if value == "Free" { return #3f4650; }
         if value == "Go" { return #075985; }
         if value == "Pro" { return #5b3b88; }
+        if value == "Google AI Pro" { return #1e4976; }
+        if value == "Google AI Ultra" { return #5b3b88; }
+        if value == "Google AI Plus" { return #1d5c63; }
         if value == "Team" { return #8a4b18; }
         if value == "Business" { return #17603a; }
         if value == "Enterprise" { return #7f2935; }
@@ -492,7 +495,7 @@ component LimitLine inherits Rectangle {
         spacing: 7px;
         Rectangle {
             // Keep the bar anchored as the countdown and local clock change.
-            width: root.show-reset-text ? 132px : min(172px, label-text.preferred-width);
+            width: root.show-reset-text ? (root.show-reset-clock-time ? 152px : 132px) : min(172px, label-text.preferred-width);
             height: parent.height;
             label-text := Text {
                 x: 0px;
@@ -508,6 +511,7 @@ component LimitLine inherits Rectangle {
                 overflow: elide;
             }
             timer := Text {
+                property <bool> highlight-timer: root.color-reset-timer && root.remaining < 0.995;
                 x: label-text.width + 5px;
                 y: 1px;
                 width: self.preferred-width;
@@ -516,10 +520,10 @@ component LimitLine inherits Rectangle {
                 text: root.reset-text;
                 accessible-role: text;
                 accessible-label: "Resets in " + root.reset-text;
-                color: root.color-reset-timer ? root.reset-color : Palette.foreground;
+                color: self.highlight-timer ? root.reset-color : Palette.foreground;
                 font-size: 9.5px;
-                font-weight: root.color-reset-timer ? 600 : 400;
-                opacity: root.color-reset-timer ? 0.96 : 0.82;
+                font-weight: self.highlight-timer ? 600 : 400;
+                opacity: self.highlight-timer ? 0.96 : 0.82;
                 vertical-alignment: center;
             }
         }

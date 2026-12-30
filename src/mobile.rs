@@ -78,6 +78,8 @@ struct PairQuery {
 #[derive(Serialize)]
 struct MobileSnapshot {
     server_time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_updated_at: Option<i64>,
     refreshing: bool,
     reset_busy: bool,
     blur_names: bool,
@@ -543,6 +545,11 @@ async fn api_state(State(state): State<MobileServerState>, headers: HeaderMap) -
         .unwrap_or_default();
     let show_antigravity_third_party_limits = config.show_antigravity_third_party_limits;
     let (groups, hidden_account_keys) = mobile_groups(&accounts, &config);
+    let usage_updated_at = accounts
+        .iter()
+        .filter(|account| account.enabled)
+        .filter_map(|account| account.snapshot.as_ref().and_then(|s| s.fetched_at))
+        .max();
     let accounts = accounts
         .into_iter()
         .enumerate()
@@ -551,6 +558,7 @@ async fn api_state(State(state): State<MobileServerState>, headers: HeaderMap) -
         .collect();
     let snapshot = MobileSnapshot {
         server_time: chrono::Utc::now().timestamp(),
+        usage_updated_at,
         refreshing: state.refreshing.load(Ordering::SeqCst),
         reset_busy: state.reset_busy.load(Ordering::SeqCst),
         blur_names: config.blur_names,
@@ -1338,7 +1346,7 @@ mod tests {
                 ],
                 reset_available_count: 0,
                 reset_credits: Vec::new(),
-                fetched_at: None,
+                fetched_at: Some(1_798_500_000),
             }),
             last_error: None,
         };
@@ -1489,7 +1497,7 @@ mod tests {
                     expires_at: None,
                     status: Some("available".into()),
                 }],
-                fetched_at: None,
+                fetched_at: Some(1_798_500_000),
             }),
             last_error: None,
         }]));
@@ -1613,6 +1621,7 @@ mod tests {
         assert!(!state_body.contains("openai:test"), "local desktop account IDs/paths must not leak to mobile");
         assert!(state_body.contains("\"always_show_reset_counter\":true"));
         assert!(state_body.contains("\"show_banked_resets\":true"));
+        assert!(state_body.contains("\"usage_updated_at\":1798500000"));
         assert!(!state_body.contains("pin_short_global"));
 
         let next_pairing_token = {

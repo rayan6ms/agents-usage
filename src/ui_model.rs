@@ -500,8 +500,8 @@ fn format_countdown(timestamp: i64, now: i64) -> String {
     let seconds = timestamp.saturating_sub(now).max(0);
     if seconds == 0 { return "0m".into(); }
     let total_minutes = seconds.saturating_add(59) / 60;
-    let total_hours = seconds.saturating_add(3_599) / 3_600;
-    if total_hours >= 24 {
+    if total_minutes >= 24 * 60 {
+        let total_hours = seconds.saturating_add(1_800) / 3_600;
         let days = total_hours / 24;
         let hours = total_hours % 24;
         format!("{days}d {hours}h")
@@ -532,7 +532,14 @@ fn format_reset_clock<T: TimeZone>(timestamp: i64, now: i64, use_24_hour: bool, 
         let hour = match date.hour() % 12 { 0 => 12, value => value };
         format!("{hour}:{:02}{}", date.minute(), if date.hour() < 12 { "am" } else { "pm" })
     };
-    format!("{countdown} ({clock})")
+    let total_minutes = timestamp.saturating_sub(now).saturating_add(59) / 60;
+    if total_minutes >= 24 * 60 {
+        const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        let day = WEEKDAYS[date.weekday().num_days_from_monday() as usize];
+        format!("{countdown} ({day} {clock})")
+    } else {
+        format!("{countdown} ({clock})")
+    }
 }
 
 fn reset_timer_color(window: &RateWindow, now: i64) -> Color {
@@ -562,20 +569,33 @@ fn format_expiry(timestamp: i64, now: i64) -> String {
 
 pub(crate) fn mask_email(email: &str) -> String {
     let Some((local, domain)) = email.split_once('@') else {
-        if email.is_empty() { return String::new(); }
-        let first = email.chars().next().unwrap_or('•');
-        return format!("{first}••••");
+        return mask_account_name(email);
     };
-    let first = local.chars().next().unwrap_or('•');
-    let count = local.chars().count().saturating_sub(1).clamp(3, 8);
-    format!("{first}{}@{domain}", "•".repeat(count))
+    let chars: Vec<char> = local.chars().collect();
+    let Some(&first) = chars.first() else {
+        return format!("•••@{domain}");
+    };
+    if chars.len() >= 5 {
+        let last = *chars.last().unwrap_or(&'•');
+        let hidden = (chars.len() - 2).clamp(3, 4);
+        format!("{first}{}{last}@{domain}", "•".repeat(hidden))
+    } else {
+        let hidden = chars.len().saturating_sub(1).clamp(3, 4);
+        format!("{first}{}@{domain}", "•".repeat(hidden))
+    }
 }
 
 pub(crate) fn mask_account_name(name: &str) -> String {
-    let mut characters = name.chars();
-    let Some(first) = characters.next() else { return String::new(); };
-    let hidden = characters.count().clamp(3, 10);
-    format!("{first}{}", "•".repeat(hidden))
+    let chars: Vec<char> = name.chars().collect();
+    let Some(&first) = chars.first() else { return String::new(); };
+    if chars.len() >= 5 {
+        let last = *chars.last().unwrap_or(&'•');
+        let hidden = (chars.len() - 2).clamp(3, 5);
+        format!("{first}{}{last}", "•".repeat(hidden))
+    } else {
+        let hidden = chars.len().saturating_sub(1).clamp(3, 5);
+        format!("{first}{}", "•".repeat(hidden))
+    }
 }
 
 pub fn color_from_name(name: &str) -> Color {
@@ -803,8 +823,13 @@ mod tests {
     }
 
     #[test]
-    fn account_name_mask_keeps_only_a_hint() {
+    fn account_name_mask_keeps_a_distinguishing_hint() {
         assert_eq!(mask_account_name("Work"), "W•••");
+        assert_eq!(mask_account_name("irekt.tec1"), "i•••••1");
+        assert_eq!(mask_account_name("irekt.tec6"), "i•••••6");
+        assert_eq!(super::mask_email("irekt.tec1@gmail.com"), "i••••1@gmail.com");
+        assert_eq!(super::mask_email("irekt.tec6@gmail.com"), "i••••6@gmail.com");
+        assert_eq!(super::mask_email("bob@gmail.com"), "b•••@gmail.com");
         assert_eq!(mask_account_name(""), "");
     }
 
@@ -846,9 +871,12 @@ mod tests {
     }
 
     #[test]
-    fn countdown_rounds_up_without_flipping_at_unit_boundaries() {
+    fn countdown_rounds_hours_nearest_without_flipping_at_unit_boundaries() {
         assert_eq!(format_countdown(7 * 24 * 60 * 60 - 1, 0), "7d 0h");
+        assert_eq!(format_countdown(6 * 24 * 60 * 60 + 4 * 60, 0), "6d 0h");
         assert_eq!(format_countdown(6 * 24 * 60 * 60 + 23 * 60 * 60, 0), "6d 23h");
+        assert_eq!(format_countdown(24 * 60 * 60 - 1, 0), "1d 0h");
+        assert_eq!(format_countdown(23 * 60 * 60 + 59 * 60, 0), "23h59m");
         assert_eq!(format_countdown(5 * 60 * 60 - 1, 0), "5h00m");
         assert_eq!(format_countdown(1, 0), "1m");
         assert_eq!(format_countdown(0, 0), "0m");
@@ -866,12 +894,13 @@ mod tests {
         let zone = chrono::FixedOffset::west_opt(3 * 3_600).unwrap();
         let reset = zone.with_ymd_and_hms(2026, 10, 23, 11, 0, 0).unwrap().timestamp();
         assert_eq!(format_reset_clock(reset, reset - 18_000, false, &zone), "5h00m (11:00am)");
-        assert_eq!(format_reset_clock(reset, reset - 86_400, true, &zone), "1d0h (11:00)");
+        assert_eq!(format_reset_clock(reset, reset - 86_400, true, &zone), "1d0h (Fri 11:00)");
         assert_eq!(format_reset_clock(reset, reset - 3_600, false, &zone), "1h00m (11:00am)");
         assert_eq!(format_reset_clock(reset, reset - 3_600, true, &zone), "1h00m (11:00)");
         assert_eq!(format_reset_clock(reset, reset - 1, true, &zone), "1m (11:00)");
         assert_eq!(format_reset_clock(reset, reset - 3_600, true, &chrono::Utc), "1h00m (14:00)");
-        assert_eq!(format_reset_clock(reset, reset - 6 * 86_400 - 23 * 3_600, false, &zone), "6d23h (11:00am)");
+        assert_eq!(format_reset_clock(reset, reset - 6 * 86_400 - 23 * 3_600, false, &zone), "6d23h (Fri 11:00am)");
+        assert_eq!(format_reset_clock(reset, reset - 6 * 86_400 - 4 * 60, false, &zone), "6d0h (Fri 11:00am)");
     }
 
     #[test]

@@ -274,7 +274,7 @@ public final class MainActivity extends Activity {
         }
 
         webView = new WebView(this);
-        webView.setBackgroundColor(BACKGROUND);
+        webView.setBackgroundColor(SURFACE);
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
