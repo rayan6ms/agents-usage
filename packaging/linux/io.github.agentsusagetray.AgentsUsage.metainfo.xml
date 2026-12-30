@@ -14,6 +14,11 @@
     <binary>agents-usage</binary>
   </provides>
   <releases>
+    <release version="0.6.5" date="2026-12-29">
+      <description>
+        <p>Prevents stale cached phone companion HTML/CSS/JS from persisting after desktop or Android updates by clearing WebView cache on upgrade, reloading after offline fallback recovery, and cache-busting companion assets.</p>
+      </description>
+    </release>
     <release version="0.6.4" date="2026-12-29">
       <description>
         <p>Polishes the phone companion layout, fixes reset countdown rounding and bullet spacing, keeps 100% unused timers neutral, improves privacy masking and Google AI plan badges, and adds reliability fixes.</p>

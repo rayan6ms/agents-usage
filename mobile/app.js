@@ -8,6 +8,8 @@ const statusNode = document.querySelector("#live-status");
 const statusTextNode = document.querySelector("#live-status-text");
 const updatedNode = document.querySelector("#updated");
 const STATE_CACHE_KEY = "agents-usage:last-state:v1";
+const RELOADED_VERSION_KEY = "agents-usage:reloaded-version:v1";
+const PAGE_APP_VERSION = document.documentElement.dataset.appVersion || "";
 const expandedOverrides = new Map();
 const revealedNames = new Set();
 const revealedEmails = new Set();
@@ -421,6 +423,17 @@ async function loadState({quiet = false} = {}) {
     if (!response.ok) throw new Error(await httpError(response, "Desktop could not provide usage."));
     const state = await response.json();
     if (!validState(state)) throw new Error("Desktop returned an invalid usage update.");
+    if (PAGE_APP_VERSION && typeof state.app_version === "string" && state.app_version && state.app_version !== PAGE_APP_VERSION) {
+      let alreadyReloaded = false;
+      try {
+        alreadyReloaded = sessionStorage.getItem(RELOADED_VERSION_KEY) === state.app_version;
+        if (!alreadyReloaded) sessionStorage.setItem(RELOADED_VERSION_KEY, state.app_version);
+      } catch {}
+      if (!alreadyReloaded) {
+        window.location.reload();
+        return true;
+      }
+    }
     isUnpaired = false;
     latestState = state;
     lastSuccess = Date.now();

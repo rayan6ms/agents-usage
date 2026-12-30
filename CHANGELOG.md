@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.5 — 2026-12-29
+
+- Fix stale cached mobile companion UI persisting after desktop or Android app updates: clear WebView HTTP cache on Android APK upgrades, automatically reload the live page when recovering from offline cache fallback, version `app.css`/`app.js` asset URLs, and self-reload when `/api/state` reports a newer desktop `app_version`.
+
 ## 0.6.4 — 2026-12-29
 
 - Redesign the mobile companion for full-bleed phone screens with a working sticky header (`overflow: clip`), full-width pill usage bars, 44px touch targets, WCAG AA contrast, desktop-connections icon, and honest provider-freshness status in the footer.

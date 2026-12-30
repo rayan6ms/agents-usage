@@ -30,6 +30,7 @@ const FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
 const PAIR_DISK_FALLBACK_COOLDOWN: Duration = Duration::from_secs(2);
 const PAIR_FAILURE_COOLDOWN: Duration = Duration::from_millis(500);
 const RESET_DISPATCH_COOLDOWN: Duration = Duration::from_secs(2);
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const ASSET_ETAG: &str = concat!("\"agents-usage-", env!("CARGO_PKG_VERSION"), "\"");
 const REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
 const PERMISSIONS_POLICY: HeaderName = HeaderName::from_static("permissions-policy");
@@ -77,6 +78,7 @@ struct PairQuery {
 
 #[derive(Serialize)]
 struct MobileSnapshot {
+    app_version: String,
     server_time: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage_updated_at: Option<i64>,
@@ -264,10 +266,25 @@ fn router(state: MobileServerState) -> Router {
         .nest("/agents-usage", build_routes(state, true))
 }
 
+fn rendered_index_html() -> &'static [u8] {
+    static RENDERED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RENDERED
+        .get_or_init(|| {
+            INDEX_HTML
+                .replace(
+                    "<html lang=\"en\">",
+                    &format!("<html lang=\"en\" data-app-version=\"{APP_VERSION}\">"),
+                )
+                .replace("./app.css", &format!("./app.css?v={APP_VERSION}"))
+                .replace("./app.js", &format!("./app.js?v={APP_VERSION}"))
+        })
+        .as_bytes()
+}
+
 async fn index(headers: HeaderMap) -> Response {
     static_response_etag(
         &headers,
-        INDEX_HTML.as_bytes(),
+        rendered_index_html(),
         "text/html; charset=utf-8",
         // The shell contains no account data. `private, no-cache` stores it in
         // WebView's HTTP cache for offline LOAD_CACHE_ELSE_NETWORK fallback
@@ -557,6 +574,7 @@ async fn api_state(State(state): State<MobileServerState>, headers: HeaderMap) -
         .map(|(key, account)| mobile_account(key, account, show_antigravity_third_party_limits))
         .collect();
     let snapshot = MobileSnapshot {
+        app_version: APP_VERSION.into(),
         server_time: chrono::Utc::now().timestamp(),
         usage_updated_at,
         refreshing: state.refreshing.load(Ordering::SeqCst),
@@ -1622,6 +1640,7 @@ mod tests {
         assert!(state_body.contains("\"always_show_reset_counter\":true"));
         assert!(state_body.contains("\"show_banked_resets\":true"));
         assert!(state_body.contains("\"usage_updated_at\":1798500000"));
+        assert!(state_body.contains(&format!("\"app_version\":\"{}\"", super::APP_VERSION)));
         assert!(!state_body.contains("pin_short_global"));
 
         let next_pairing_token = {

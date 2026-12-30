@@ -67,6 +67,7 @@ public final class MainActivity extends Activity {
     private static final String ENDPOINTS_KEY = "endpoint_bases";
     private static final String LAST_ENDPOINT_KEY = "last_endpoint";
     private static final String DEVICE_ID_KEY = "device_id";
+    private static final String LAST_VERSION_CODE_KEY = "last_version_code";
     private static final int BACKGROUND = Color.rgb(18, 19, 21);
     private static final int SURFACE = Color.rgb(32, 33, 36);
     private static final int CONTROL = Color.rgb(42, 44, 48);
@@ -103,6 +104,7 @@ public final class MainActivity extends Activity {
     private boolean healthCheckInProgress;
     private boolean usagePageAvailable;
     private boolean loadingCachedFallback;
+    private boolean loadedFromCache;
     private String currentBase;
     private OnBackInvokedCallback backInvokedCallback;
     private ConnectivityManager connectivityManager;
@@ -151,6 +153,10 @@ public final class MainActivity extends Activity {
         loadEndpoints();
         buildInterface();
         configureWebView();
+        if (preferences.getInt(LAST_VERSION_CODE_KEY, 0) != BuildConfig.VERSION_CODE) {
+            webView.clearCache(true);
+            preferences.edit().putInt(LAST_VERSION_CODE_KEY, BuildConfig.VERSION_CODE).apply();
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             backInvokedCallback = this::handleBack;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -221,6 +227,9 @@ public final class MainActivity extends Activity {
         super.onResume();
         periodicHealthEnabled = true;
         mainHandler.removeCallbacks(periodicHealthCheck);
+        if (loadedFromCache && !pairingActive() && setupView.getVisibility() != View.VISIBLE) {
+            verifyCurrentEndpoint();
+        }
         mainHandler.postDelayed(periodicHealthCheck, HEALTH_INTERVAL_MS);
     }
 
@@ -474,6 +483,7 @@ public final class MainActivity extends Activity {
         mainFrameFailed = false;
         usagePageAvailable = false;
         loadingCachedFallback = false;
+        loadedFromCache = false;
         currentBase = null;
         webView.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
         showNotice("Connecting to the desktop…", false);
@@ -522,6 +532,7 @@ public final class MainActivity extends Activity {
         mainFrameFailed = false;
         usagePageAvailable = false;
         loadingCachedFallback = false;
+        loadedFromCache = false;
         webView.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
         setupView.setVisibility(View.GONE);
         webView.setVisibility(View.VISIBLE);
@@ -629,6 +640,7 @@ public final class MainActivity extends Activity {
 
     private void cachedEndpointFailed(String reason) {
         loadingCachedFallback = false;
+        loadedFromCache = false;
         usagePageAvailable = false;
         webView.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
         Object failureMessage = webView.getTag();
@@ -660,6 +672,7 @@ public final class MainActivity extends Activity {
         if (!base.equals(currentBase)) return;
         usagePageAvailable = false;
         loadingCachedFallback = false;
+        loadedFromCache = false;
         currentBase = null;
         webView.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
         webView.loadUrl("about:blank");
@@ -677,6 +690,12 @@ public final class MainActivity extends Activity {
                 if (generation != connectionGeneration.get() || isFinishing() || isDestroyed()) return;
                 healthCheckInProgress = false;
                 if (pairingActive() || setupView.getVisibility() == View.VISIBLE || !checkedBase.equals(currentBase)) return;
+                if (status == HttpURLConnection.HTTP_NO_CONTENT) {
+                    if (loadedFromCache) {
+                        loadEndpoint(checkedBase);
+                    }
+                    return;
+                }
                 if (status != HttpURLConnection.HTTP_NO_CONTENT) {
                     boolean rejected = status == HttpURLConnection.HTTP_UNAUTHORIZED
                             || status == HttpURLConnection.HTTP_FORBIDDEN;
@@ -1050,6 +1069,7 @@ public final class MainActivity extends Activity {
             if (mainFrameFailed) return;
             if (loadingCachedFallback) {
                 loadingCachedFallback = false;
+                loadedFromCache = true;
                 usagePageAvailable = true;
                 webView.setTag(null);
                 webView.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
